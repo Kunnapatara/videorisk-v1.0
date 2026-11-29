@@ -9,7 +9,7 @@ import { mediaInspector } from '../src/server/pipeline/mediaInspector';
 import { policyIntelligenceEngine } from '../src/server/intelligence/policyIntelligence';
 import { storage } from '../src/server/storage';
 import { apiRouter } from '../src/server/routes/api';
-import { MediaMetadata, RiskReport, TopIssue, ScanJob } from '../src/types';
+import { MediaMetadata, RiskReport, TopIssue, ScanJob, FingerprintRecord, StoredAudioSignature, StoredVisualSignature } from '../src/types';
 
 const execFileAsync = promisify(execFile);
 
@@ -2262,6 +2262,344 @@ export async function runEvidenceIntegrityRegressionTests() {
     console.log('  ✅ PASS: Case 18: Audio Transcription verified via canonical identity & allowed alias; unapproved fails closed');
 
 
+
+    // =========================================================================
+    // CASE 19 (PHASE 2B): THUMBNAIL OCR HONESTY & FINGERPRINT RE-SCAN MATCHING
+    // =========================================================================
+    console.log('\n[Case 19: Thumbnail OCR Honesty & Fingerprint-Backed Re-scan Matching]');
+
+    const emptyAudioStub: any = {
+      hasVoiceover: false,
+      voiceoverRatio: 0,
+      silenceRatio: 0.2,
+      averageVolumeDb: -18,
+      isAudible: true,
+      meanVolumeDb: -18,
+      hasMusicDetected: false,
+      repeatedAudioSegments: [],
+      segments: [],
+      speechAnalysisStatus: 'NOT_ASSESSED',
+      musicAnalysisStatus: 'NOT_ASSESSED',
+      repeatedAudioStatus: 'NO_SIGNAL_DETECTED',
+      detectors: {
+        audio_silence_volume: { detectorName: 'ffmpeg_silence_and_volume', version: '1.0.0', status: 'NO_SIGNAL_DETECTED', executionDurationMs: 10 },
+        audio_repeated_segments: { detectorName: 'subband_spectral_audio_fingerprint', version: '1.0.0', status: 'NO_SIGNAL_DETECTED', executionDurationMs: 10 },
+      },
+    };
+    const emptyVideoStub: any = {
+      scenesCount: 2,
+      framesSampled: 3,
+      hasSlideshowPattern: false,
+      repeatedFootageSegments: [],
+      templateRepetitions: [],
+      averagePacingSeconds: 10,
+      tempFramesDir: '',
+      slideshowAnalysisStatus: 'NO_SIGNAL_DETECTED',
+      repeatedFootageStatus: 'NO_SIGNAL_DETECTED',
+      templateAnalysisStatus: 'NO_SIGNAL_DETECTED',
+      detectors: {
+        video_scene_cut: { detectorName: 'ffmpeg_scene_select', version: '1.0.0', status: 'DETECTED', executionDurationMs: 10 },
+        video_repeated_footage: { detectorName: 'perceptual_hash_comparator', version: '1.0.0', status: 'NO_SIGNAL_DETECTED', executionDurationMs: 10 },
+      },
+    };
+
+    // 19.1 Thumbnail OCR UNAVAILABLE -> ANALYSIS_UNAVAILABLE & non-LOW_RISK
+    const thumbOcrFailMeta: any = {
+      filename: 'thumb.jpg',
+      originalSize: 120000,
+      width: 1280,
+      height: 720,
+      aspectRatio: '16:9',
+      isStandardAspect: true,
+      format: 'mjpeg',
+      meanLuminance: 120,
+      visualAnalysisStatus: 'NOT_ASSESSED',
+      ocrAnalysisStatus: 'ANALYSIS_UNAVAILABLE',
+      extractedText: null,
+      textDensityRatio: null,
+      detectors: {
+        thumbnail_ocr: {
+          detectorName: 'local_ocr_adapter',
+          version: '1.0.0',
+          status: 'ANALYSIS_UNAVAILABLE',
+          executionStatus: 'UNAVAILABLE',
+          executionDurationMs: 5,
+          failureReason: 'Configured TESSERACT_PATH not found',
+        },
+      },
+    };
+    const tlThumbFail = policyIntelligenceEngine.generateEvidenceTimeline({
+      scanId: 'scan_thumb_ocr_fail',
+      metadata: dummyMeta,
+      scanMode: 'standard',
+      audioResult: emptyAudioStub,
+      videoResult: emptyVideoStub,
+      thumbnailMetadata: thumbOcrFailMeta,
+    });
+    const repThumbFail = policyIntelligenceEngine.buildReport({
+      scanId: 'scan_thumb_ocr_fail',
+      metadata: dummyMeta,
+      scanMode: 'standard',
+      audioResult: emptyAudioStub,
+      videoResult: emptyVideoStub,
+      thumbnailMetadata: thumbOcrFailMeta,
+    }, tlThumbFail);
+    assert.strictEqual(repThumbFail.domainReports.thumbnail.status, 'ANALYSIS_UNAVAILABLE', '19.1a Thumbnail OCR failure yields ANALYSIS_UNAVAILABLE');
+    assert.strictEqual(repThumbFail.domainReports.thumbnail.details?.visualOcrAssessed, false, '19.1b Thumbnail visualOcrAssessed is false on failure');
+    assert(repThumbFail.overallRisk !== 'LOW_RISK', '19.1c Thumbnail OCR failure prevents misleading LOW_RISK');
+    assert(tlThumbFail.some(t => t.type === 'thumbnail_ocr_unavailable'), '19.1d Timeline documents thumbnail_ocr_unavailable');
+
+    // 19.2 Thumbnail OCR NO_SIGNAL_DETECTED & DETECTED honesty
+    const thumbOcrCleanMeta: any = { ...thumbOcrFailMeta, ocrAnalysisStatus: 'NO_SIGNAL_DETECTED', detectors: { thumbnail_ocr: { detectorName: 'local_ocr_adapter', version: '1.0.0', status: 'NO_SIGNAL_DETECTED', executionDurationMs: 25 } } };
+    const tlThumbClean = policyIntelligenceEngine.generateEvidenceTimeline({ scanId: 's_tc', metadata: dummyMeta, scanMode: 'standard', audioResult: emptyAudioStub, videoResult: emptyVideoStub, thumbnailMetadata: thumbOcrCleanMeta });
+    const repThumbClean = policyIntelligenceEngine.buildReport({ scanId: 's_tc', metadata: dummyMeta, scanMode: 'standard', audioResult: emptyAudioStub, videoResult: emptyVideoStub, thumbnailMetadata: thumbOcrCleanMeta }, tlThumbClean);
+    assert.strictEqual(repThumbClean.domainReports.thumbnail.status, 'NOT_ASSESSED', '19.2a NO_SIGNAL_DETECTED keeps thumbnail clickbait domain as NOT_ASSESSED');
+    assert.strictEqual(repThumbClean.domainReports.thumbnail.details?.visualOcrAssessed, true, '19.2b NO_SIGNAL_DETECTED truthfully records visualOcrAssessed=true');
+
+    const thumbOcrDetectedMeta: any = { ...thumbOcrFailMeta, ocrAnalysisStatus: 'DETECTED', extractedText: 'TUTORIAL GUIDE', textDensityRatio: 0.15, visualAnalysisStatus: 'REVIEW_RECOMMENDED', detectors: { thumbnail_ocr: { detectorName: 'local_ocr_adapter', version: '1.0.0', status: 'DETECTED', executionDurationMs: 25, confidence: 0.91 } } };
+    const tlThumbDet = policyIntelligenceEngine.generateEvidenceTimeline({ scanId: 's_td', metadata: dummyMeta, scanMode: 'standard', audioResult: emptyAudioStub, videoResult: emptyVideoStub, thumbnailMetadata: thumbOcrDetectedMeta });
+    const repThumbDet = policyIntelligenceEngine.buildReport({ scanId: 's_td', metadata: dummyMeta, scanMode: 'standard', audioResult: emptyAudioStub, videoResult: emptyVideoStub, thumbnailMetadata: thumbOcrDetectedMeta }, tlThumbDet);
+    assert.strictEqual(repThumbDet.domainReports.thumbnail.details?.visualOcrAssessed, true, '19.2c DETECTED sets visualOcrAssessed=true');
+    assert.strictEqual(repThumbDet.domainReports.thumbnail.details?.ocrAnalysisStatus, 'DETECTED', '19.2d DETECTED records ocrAnalysisStatus=DETECTED');
+
+    // Helpers for deterministic perceptual fingerprints
+    const makeVisualSig = (t: number, patternIdx: number): StoredVisualSignature => {
+      const patterns = [
+        ['00000000000000', 'ffffffffffffff'],
+        ['f0f0f0f0f0f0f0', '0f0f0f0f0f0f0f'],
+        ['aaaa5555aaaa55', '5555aaaa5555aa'],
+        ['cccc3333cccc33', '3333cccc3333cc'],
+        ['123456789abcde', 'edcba987654321'],
+        ['89abcdef012345', '543210fedcba98'],
+      ];
+      const [hGrad, vGrad] = patterns[patternIdx % patterns.length];
+      return {
+        timestamp: t,
+        hGrad,
+        vGrad,
+        meanY: 110 + (patternIdx * 17) % 100,
+        stdDevY: 24,
+        meanR: 90 + (patternIdx * 19) % 120,
+        meanG: 100 + (patternIdx * 23) % 110,
+        meanB: 120 + (patternIdx * 29) % 100,
+      };
+    };
+    const makeAudioSig = (sec: number, seed: number): StoredAudioSignature => ({
+      sec,
+      duration: 2,
+      rms: 500,
+      zcr: 0.09,
+      spectralProfile: Array.from({ length: 16 }, (_, i) =>
+        parseFloat(Math.max(0.01, Math.sin((i + 1) * (seed + 1) * 0.7) + 1.1).toFixed(4))
+      ),
+    });
+    const makeFpPair = (scanId: string, vis: StoredVisualSignature[], aud: StoredAudioSignature[], visVer = '1.0.0'): FingerprintRecord[] => [
+      {
+        id: `fp_vis_${scanId}`,
+        scanId,
+        userId: 'u_fp_test',
+        fingerprintType: 'visual_dhash_sequence',
+        algorithm: 'perceptual_hash_comparator',
+        algorithmVersion: visVer,
+        fingerprintHash: `vis_${scanId}`,
+        signatureCount: vis.length,
+        payload: vis,
+        provenance: 'test',
+        sourceStage: 'Scene analysis',
+        createdAt: '2026-06-05T10:00:00.000Z',
+        updatedAt: '2026-06-05T10:00:00.000Z',
+      },
+      {
+        id: `fp_aud_${scanId}`,
+        scanId,
+        userId: 'u_fp_test',
+        fingerprintType: 'audio_spectral_sequence',
+        algorithm: 'subband_spectral_audio_fingerprint',
+        algorithmVersion: '1.0.0',
+        fingerprintHash: `aud_${scanId}`,
+        signatureCount: aud.length,
+        payload: aud,
+        provenance: 'test',
+        sourceStage: 'Audio & transcript',
+        createdAt: '2026-06-05T10:00:00.000Z',
+        updatedAt: '2026-06-05T10:00:00.000Z',
+      },
+    ];
+
+    const baseVisSeq = [makeVisualSig(0, 0), makeVisualSig(6, 1), makeVisualSig(12, 2), makeVisualSig(16, 3), makeVisualSig(22, 4), makeVisualSig(28, 5)];
+    const baseAudSeq = [makeAudioSig(0, 1), makeAudioSig(6, 2), makeAudioSig(12, 3), makeAudioSig(16, 4), makeAudioSig(22, 5), makeAudioSig(28, 6)];
+    const origFpBase = makeFpPair('base_fp', baseVisSeq, baseAudSeq);
+
+    const fpBaselineReport: RiskReport = {
+      ...baselineRepVisual,
+      scanId: 'base_fp',
+      topIssues: [
+        {
+          ...baselineRepVisual.topIssues[0],
+          id: 'issue_fp_1',
+          domain: 'video_audio',
+          type: 'repeated_visual_footage',
+          what: '🟡 Repeated Visual Footage (96% match)',
+          where: '00:12–00:18',
+          timestampSeconds: 12,
+          policyArea: 'REUSED CONTENT',
+          category: 'reused_content',
+        },
+      ],
+    };
+    const fpCleanRevReport: RiskReport = {
+      ...fpBaselineReport,
+      scanId: 'rev_fp',
+      topIssues: [],
+      detectors: {
+        video_repeated_footage: { detectorName: 'perceptual_hash_comparator', version: '1.0.0', status: 'NO_SIGNAL_DETECTED', executionDurationMs: 80, confidence: 0.95 } as any,
+      },
+      domainReports: {
+        ...fpBaselineReport.domainReports,
+        video_audio: { domain: 'video_audio', domainLabel: 'V&A', status: 'NO_MAJOR_RISK_SIGNALS_DETECTED', summary: 'Clean', findingsCount: 0, confidence: 'HIGH', limitations: 'Clean' },
+      },
+    };
+    const fpOrigScan = { status: 'COMPLETED', metadata: { ...dummyMeta, durationSeconds: 30, sha256: '1'.repeat(64) } };
+    const fpRevScan30 = { status: 'COMPLETED', metadata: { ...dummyMeta, durationSeconds: 30, sha256: '2'.repeat(64) } };
+
+    // 19.3 Re-encoded Identical (different SHA-256, identical visual/audio fingerprints) -> REJECTED
+    const compReencoded = policyIntelligenceEngine.generateComparison(fpBaselineReport, fpCleanRevReport, {
+      originalScanRecord: fpOrigScan,
+      revisedScanRecord: fpRevScan30,
+      originalFingerprints: origFpBase,
+      revisedFingerprints: makeFpPair('rev_reenc', baseVisSeq, baseAudSeq),
+    });
+    assert.strictEqual(compReencoded.mediaIdentity?.fingerprintVerificationStatus, 'REENCODED_IDENTICAL', '19.3a Classifies re-encoded match as REENCODED_IDENTICAL');
+    assert.strictEqual(compReencoded.resolvedIssues.length, 0, '19.3b Re-encoded identical media cannot verify resolution');
+    assert(compReencoded.notVerifiedIssues!.some(i => i.includes('re-encoded identical')), '19.3c Explains re-encoded identical content');
+
+    // 19.4a Shifted Timeline (+12s intro prepended): Persisting issue at 00:24–00:30 still matches baseline 00:12–00:18
+    const shiftedVisPersist = [
+      makeVisualSig(0, 5), // new intro frame
+      ...baseVisSeq.map(v => ({ ...v, timestamp: v.timestamp + 12 })),
+    ];
+    const shiftedAudPersist = [
+      makeAudioSig(0, 12),
+      ...baseAudSeq.map(a => ({ ...a, sec: a.sec + 12 })),
+    ];
+    const compShiftPersist = policyIntelligenceEngine.generateComparison(
+      fpBaselineReport,
+      {
+        ...fpBaselineReport,
+        scanId: 'rev_shift_persist',
+        topIssues: [
+          {
+            ...fpBaselineReport.topIssues[0],
+            id: 'issue_shifted_persist',
+            where: '00:24–00:30',
+            timestampSeconds: 24,
+          },
+        ],
+      },
+      {
+        originalScanRecord: fpOrigScan,
+        revisedScanRecord: { status: 'COMPLETED', metadata: { ...dummyMeta, durationSeconds: 42, sha256: '3'.repeat(64) } },
+        originalFingerprints: origFpBase,
+        revisedFingerprints: makeFpPair('rev_shift_persist', shiftedVisPersist, shiftedAudPersist),
+      }
+    );
+    assert.strictEqual(compShiftPersist.mediaIdentity?.detectedOffsetSeconds, 12, '19.4a Detects +12s temporal offset');
+    assert.strictEqual(compShiftPersist.mediaIdentity?.fingerprintVerificationStatus, 'SHIFTED_ALIGNED', '19.4b Status is SHIFTED_ALIGNED');
+    assert.strictEqual(compShiftPersist.remainingIssues.length, 1, '19.4c Persisting issue shifted by +12s matches baseline accurately');
+    assert.strictEqual(compShiftPersist.resolvedIssues.length, 0, '19.4d Persisting shifted issue is not marked Resolved');
+
+    // 19.4b Shifted Timeline (+12s intro) WITH localized fix in [24s..30s] -> RESOLVED
+    const shiftedVisFixed = shiftedVisPersist.map(v =>
+      v.timestamp >= 22 && v.timestamp <= 30
+        ? { ...makeVisualSig(v.timestamp, 99), hGrad: '99998888777766', vGrad: '66777788889999', meanR: 250, meanG: 10, meanB: 10, meanY: 20 }
+        : v
+    );
+    const compShiftFixed = policyIntelligenceEngine.generateComparison(fpBaselineReport, fpCleanRevReport, {
+      originalScanRecord: fpOrigScan,
+      revisedScanRecord: { status: 'COMPLETED', metadata: { ...dummyMeta, durationSeconds: 42, sha256: '4'.repeat(64) } },
+      originalFingerprints: origFpBase,
+      revisedFingerprints: makeFpPair('rev_shift_fixed', shiftedVisFixed, shiftedAudPersist),
+    });
+    assert.strictEqual(compShiftFixed.mediaIdentity?.detectedOffsetSeconds, 12, '19.4e Detects +12s offset on edited video');
+    assert.strictEqual(compShiftFixed.resolvedIssues.length, 1, '19.4f Shifted media with localized edit inside defect window confirms Resolved');
+
+    // 19.5 Targeted Excision (trimmed 12s-18s defect out of 30s -> 24s video where tail matches at 16s & 22s -> Wait: defect ends at 18s; test defect 14s-22s excised leaving 22s video where 24s & 28s tail aligns at 16s & 20s)
+    const excisionBaseline: RiskReport = {
+      ...fpBaselineReport,
+      topIssues: [{ ...fpBaselineReport.topIssues[0], where: '00:14–00:22', timestampSeconds: 14 }],
+    };
+    const excusedRevVis = [
+      makeVisualSig(0, 0),
+      makeVisualSig(6, 1),
+      makeVisualSig(12, 2),
+      // suffix from 22s and 28s shifted earlier by 8s -> 14s and 20s
+      makeVisualSig(14, 4),
+      makeVisualSig(20, 5),
+    ];
+    const excusedRevAud = [
+      makeAudioSig(0, 1),
+      makeAudioSig(6, 2),
+      makeAudioSig(12, 3),
+      makeAudioSig(14, 5),
+      makeAudioSig(20, 6),
+    ];
+    const compExcision = policyIntelligenceEngine.generateComparison(excisionBaseline, fpCleanRevReport, {
+      originalScanRecord: fpOrigScan,
+      revisedScanRecord: { status: 'COMPLETED', metadata: { ...dummyMeta, durationSeconds: 21, sha256: '5'.repeat(64) } },
+      originalFingerprints: origFpBase,
+      revisedFingerprints: makeFpPair('rev_excision', excusedRevVis, excusedRevAud),
+    });
+    assert.strictEqual(compExcision.resolvedIssues.length, 1, '19.5a Targeted excision confirmed when post-defect suffix aligns');
+
+    // 19.6 Unrelated Revised Upload -> REJECTED
+    const unrelatedVis = [0, 6, 12, 18, 24].map((t, idx) => ({
+      timestamp: t,
+      hGrad: 'ffffffffffffff',
+      vGrad: '00000000000000',
+      meanY: 10 + idx,
+      stdDevY: 30,
+      meanR: 10,
+      meanG: 20,
+      meanB: 200,
+    }));
+    const unrelatedAud = [0, 6, 12, 18, 24].map((sec) => ({
+      sec,
+      duration: 2,
+      rms: 600,
+      zcr: 0.25,
+      spectralProfile: Array.from({ length: 16 }, (_, i) => (i === 0 ? 5.0 : 0.05)),
+    }));
+    const compUnrelated = policyIntelligenceEngine.generateComparison(fpBaselineReport, fpCleanRevReport, {
+      originalScanRecord: fpOrigScan,
+      revisedScanRecord: fpRevScan30,
+      originalFingerprints: origFpBase,
+      revisedFingerprints: makeFpPair('rev_unrel', unrelatedVis, unrelatedAud),
+    });
+    assert.strictEqual(compUnrelated.mediaIdentity?.fingerprintVerificationStatus, 'UNRELATED_MEDIA', '19.6a Unrelated upload classified as UNRELATED_MEDIA');
+    assert.strictEqual(compUnrelated.resolvedIssues.length, 0, '19.6b Unrelated upload cannot resolve issue');
+    assert(compUnrelated.notVerifiedIssues!.some(i => i.includes('unrelated')), '19.6c Reason identifies unrelated upload');
+
+    // 19.7 Incompatible Fingerprint Version & Cross-Modal Divergence -> FAIL CLOSED
+    const compIncompat = policyIntelligenceEngine.generateComparison(fpBaselineReport, fpCleanRevReport, {
+      originalScanRecord: fpOrigScan,
+      revisedScanRecord: fpRevScan30,
+      originalFingerprints: origFpBase,
+      revisedFingerprints: makeFpPair('rev_v2', baseVisSeq, baseAudSeq, '2.0.0'),
+    });
+    assert.strictEqual(compIncompat.mediaIdentity?.fingerprintVerificationStatus, 'INCOMPATIBLE_VERSION', '19.7a Detects INCOMPATIBLE_VERSION');
+    assert.strictEqual(compIncompat.resolvedIssues.length, 0, '19.7b Incompatible fingerprint version blocks resolution');
+
+    const compCrossModal = policyIntelligenceEngine.generateComparison(fpBaselineReport, fpCleanRevReport, {
+      originalScanRecord: fpOrigScan,
+      revisedScanRecord: fpRevScan30,
+      originalFingerprints: origFpBase,
+      revisedFingerprints: makeFpPair('rev_xmodal', unrelatedVis, baseAudSeq),
+    });
+    assert.strictEqual(compCrossModal.mediaIdentity?.fingerprintVerificationStatus, 'CROSS_MODAL_DIVERGENCE', '19.7c Detects CROSS_MODAL_DIVERGENCE');
+    assert.strictEqual(compCrossModal.mediaIdentity?.crossModalDisagreement, true, '19.7d Sets crossModalDisagreement=true');
+    assert.strictEqual(compCrossModal.resolvedIssues.length, 0, '19.7e Cross-modal divergence blocks automated resolution');
+
+    console.log('  ✅ PASS: Case 19: Thumbnail OCR domain honesty & all fingerprint re-scan scenarios verified');
 
     console.log('\n======================================================');
     console.log('✅ ALL EVIDENCE INTEGRITY & REGRESSION TESTS PASSED');

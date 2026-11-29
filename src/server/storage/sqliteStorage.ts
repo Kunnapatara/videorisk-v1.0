@@ -76,8 +76,10 @@ import { validateTestDatabaseTarget } from './testIsolation';
 import { isProductionEnvironment } from '../config/environment';
 import { isVerifiedOwnerUser } from '../services/ownerAuth';
 import {
+  EVIDENCE_INTEGRITY_HASH_VERSION,
   computeEvidenceIntegritySha256,
-  deriveEvidenceStage
+  deriveEvidenceStage,
+  evaluateEvidenceIntegrity
 } from '../services/intelligenceRepositoryService';
 
 export interface MigrationRecord {
@@ -2068,9 +2070,66 @@ export class SqliteStorageRepository implements IStorageRepository {
     },
 
     deleteScan: async (id: string): Promise<boolean> => {
-      await this.channelIntelligence.removeScanReferences(id);
-      const res = this.db.prepare('DELETE FROM scans WHERE id = ?').run(id);
-      return Number(res.changes) > 0;
+      let deleted = false;
+      await this.runTransaction(db => {
+        const existing = db.prepare('SELECT id FROM scans WHERE id = ?').get(id) as { id: string } | undefined;
+        if (!existing) {
+          deleted = false;
+          return;
+        }
+
+        const ciRows = db.prepare(`
+          SELECT id, source_scan_ids_json, source_video_identities_json
+          FROM channel_intelligence
+          WHERE source_scan_ids_json LIKE ?
+        `).all(`%"${id}"%`) as any[];
+
+        const now = new Date().toISOString();
+        for (const row of ciRows) {
+          let scanIds: string[] = [];
+          try { scanIds = JSON.parse(row.source_scan_ids_json || '[]'); } catch {}
+          if (scanIds.includes(id)) {
+            const updatedScanIds = scanIds.filter(sId => sId !== id);
+            let identities: any[] = [];
+            try { identities = JSON.parse(row.source_video_identities_json || '[]'); } catch {}
+            const updatedIdentities = identities.filter(v => v.scanId !== id);
+            db.prepare(`
+              UPDATE channel_intelligence
+              SET status = 'STALE',
+                  source_scan_ids_json = ?,
+                  source_video_identities_json = ?,
+                  sample_size = ?,
+                  updated_at = ?
+              WHERE id = ?
+            `).run(
+              JSON.stringify(updatedScanIds),
+              JSON.stringify(updatedIdentities),
+              updatedScanIds.length,
+              now,
+              row.id
+            );
+          }
+        }
+
+        // Remove any comparison referencing deleted scan as either original or revised scan
+        db.prepare('DELETE FROM comparisons WHERE original_scan_id = ? OR revised_scan_id = ?').run(id, id);
+
+        // Detach child scan parent pointers so surviving child scans never keep dangling parent_scan_id
+        db.prepare('UPDATE scans SET parent_scan_id = NULL WHERE parent_scan_id = ?').run(id);
+
+        // Nullify parent/comparison pointers on surviving detection_history records and delete rows for this scan
+        db.prepare(`
+          UPDATE detection_history
+          SET parent_scan_id = CASE WHEN parent_scan_id = ? THEN NULL ELSE parent_scan_id END,
+              comparison_scan_id = CASE WHEN comparison_scan_id = ? THEN NULL ELSE comparison_scan_id END
+          WHERE (parent_scan_id = ? OR comparison_scan_id = ?) AND scan_id != ?
+        `).run(id, id, id, id, id);
+        db.prepare('DELETE FROM detection_history WHERE scan_id = ?').run(id);
+
+        const res = db.prepare('DELETE FROM scans WHERE id = ?').run(id);
+        deleted = Number(res.changes) > 0;
+      });
+      return deleted;
     },
 
     isMediaShared: async (filePath: string, excludeScanId: string): Promise<boolean> => {
@@ -2437,6 +2496,7 @@ export class SqliteStorageRepository implements IStorageRepository {
             confidence: normalized.confidence === undefined ? null : normalized.confidence,
             category: normalized.category || null,
             severity: normalized.severity || null,
+            integrityHashVersion: EVIDENCE_INTEGRITY_HASH_VERSION,
           });
           stmt.run(
             normalized.id,
@@ -2460,15 +2520,21 @@ export class SqliteStorageRepository implements IStorageRepository {
       });
     },
 
-    getEvidence: async (scanId: string): Promise<EvidenceItem[]> => {
-      const rows = this.db.prepare('SELECT data_json FROM evidence WHERE scan_id = ? ORDER BY created_at ASC').all(scanId) as any[];
-      return rows.map(r => JSON.parse(r.data_json));
+    getEvidence: async (scanId: string): Promise<PersistedEvidenceRecord[]> => {
+      const rows = this.db.prepare(`
+        SELECT e.scan_id, e.data_json, COALESCE(e.user_id, s.user_id) as user_id, e.stage, e.integrity_sha256, e.metadata_json, e.created_at, e.updated_at
+        FROM evidence e
+        LEFT JOIN scans s ON s.id = e.scan_id
+        WHERE e.scan_id = ?
+        ORDER BY e.created_at ASC
+      `).all(scanId) as any[];
+      return rows.map(r => this.mapPersistedEvidenceRow(r));
     },
 
     getEvidenceForUser: async (scanId: string, userId: string): Promise<PersistedEvidenceRecord[]> => {
       if (!userId || !userId.trim()) return [];
       const rows = this.db.prepare(`
-        SELECT e.data_json, e.user_id, e.stage, e.integrity_sha256, e.metadata_json, e.created_at, e.updated_at
+        SELECT e.scan_id, e.data_json, e.user_id, e.stage, e.integrity_sha256, e.metadata_json, e.created_at, e.updated_at
         FROM evidence e
         INNER JOIN scans s ON s.id = e.scan_id
         WHERE e.scan_id = ? AND s.user_id = ?
@@ -2503,7 +2569,7 @@ export class SqliteStorageRepository implements IStorageRepository {
       }
 
       const rows = this.db.prepare(`
-        SELECT e.data_json, COALESCE(e.user_id, s.user_id) as user_id, e.stage, e.integrity_sha256, e.metadata_json, e.created_at, e.updated_at
+        SELECT e.scan_id, e.data_json, COALESCE(e.user_id, s.user_id) as user_id, e.stage, e.integrity_sha256, e.metadata_json, e.created_at, e.updated_at
         FROM evidence e
         INNER JOIN scans s ON s.id = e.scan_id
         WHERE ${conditions.join(' AND ')}
@@ -2525,14 +2591,28 @@ export class SqliteStorageRepository implements IStorageRepository {
         metadataJson = undefined;
       }
     }
-    return {
+    const storedHash =
+      typeof row.integrity_sha256 === 'string' && row.integrity_sha256.trim().length > 0
+        ? row.integrity_sha256.trim()
+        : null;
+    const baseRecord: PersistedEvidenceRecord = {
       ...parsed,
-      userId: row.user_id,
+      userId: row.user_id || '',
       stage: row.stage || deriveEvidenceStage(parsed),
-      integritySha256: row.integrity_sha256 || computeEvidenceIntegritySha256(parsed),
+      integritySha256: storedHash,
       metadataJson,
       createdAt: row.created_at,
       updatedAt: row.updated_at || row.created_at,
+    };
+    const integrity = evaluateEvidenceIntegrity(baseRecord, {
+      expectedScanId: row.scan_id || null,
+    });
+    return {
+      ...baseRecord,
+      integrityHashVersion: integrity.integrityHashVersion,
+      integrityVerified: integrity.integrityVerified,
+      integrityStatus: integrity.integrityStatus,
+      ...(integrity.integrityReason ? { integrityReason: integrity.integrityReason } : {}),
     };
   }
 

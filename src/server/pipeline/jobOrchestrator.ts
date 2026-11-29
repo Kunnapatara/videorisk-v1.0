@@ -3,7 +3,7 @@ import { storage, IStorageRepository } from '../storage';
 import { mediaInspector, MediaInspectionError } from './mediaInspector';
 import { proxyGenerator, ProxyGenerationError } from './proxyGenerator';
 import { audioProcessor, AudioProcessingError } from './audioProcessor';
-import { videoProcessor, VideoProcessingError } from './videoProcessor';
+import { videoProcessor, VideoProcessingError, sanitizeOcrDiagnostic } from './videoProcessor';
 import { thumbnailInspector } from './thumbnailInspector';
 import { policyIntelligenceEngine } from '../intelligence/policyIntelligence';
 import { creditService } from '../services/creditService';
@@ -16,7 +16,18 @@ import {
   extractMediaSha256Fingerprint,
   extractVisualDhashFingerprint,
 } from '../services/intelligenceRepositoryService';
-import { ScanJob, ScanStage, JobStatus, ThumbnailMetadata, JobQueueRecord, FencingError, ReScanComparison, RiskReport } from '../../types';
+import {
+  FingerprintRecord,
+  ScanJob,
+  ScanStage,
+  JobStatus,
+  ThumbnailMetadata,
+  JobQueueRecord,
+  FencingError,
+  ReScanComparison,
+  RiskReport,
+  VideoOcrResult,
+} from '../../types';
 
 export interface JobOrchestratorPipelineDeps {
   mediaInspector?: Pick<typeof mediaInspector, 'inspect'>;
@@ -494,7 +505,45 @@ export class JobOrchestrator {
         }
         videoResult.detectors.video_ocr = mapVideoOcrDetectorReport(videoOcr, metadata, scan.scanMode);
       } catch (ocrErr: any) {
-        console.warn('[JobOrchestrator] Video OCR analysis warning:', ocrErr);
+        const sanitizedFailure = sanitizeOcrDiagnostic(
+          String(ocrErr?.message || ocrErr || 'Full-video OCR execution failed'),
+          240
+        );
+        console.warn('[JobOrchestrator] Video OCR execution failed:', sanitizedFailure);
+        const failedVideoOcr: VideoOcrResult = {
+          status: 'ANALYSIS_UNAVAILABLE',
+          executionStatus: 'FAILED',
+          failureClassification: 'OCR_ENGINE_FAILURE',
+          failureReason: sanitizedFailure,
+          framesInspected: 0,
+          totalCandidateFrames: 0,
+          coverageRatio: 0,
+          samplingCoverageRatio: null,
+          timelineCoverageStatus: 'NOT_VERIFIED',
+          timelineCoverageRatio: null,
+          ocrExecutionSuccessRatio: 0,
+          plannedTimestamps: [],
+          extractedTimestamps: [],
+          succeededTimestamps: [],
+          framesTargeted: 0,
+          framesExtracted: 0,
+          framesExtractionFailed: 0,
+          framesAttempted: 0,
+          framesSucceeded: 0,
+          framesFailed: 0,
+          framesOcrFailed: 0,
+          framesSkipped: 0,
+          isPartial: false,
+          limitations: 'Full-video OCR execution raised an error and could not assess on-screen visual text. Manual review recommended.',
+          executionDurationMs: 0,
+          detectedFrames: [],
+          allExtractedText: []
+        };
+        videoResult.videoOcr = failedVideoOcr;
+        if (!videoResult.detectors) {
+          videoResult.detectors = {};
+        }
+        videoResult.detectors.video_ocr = mapVideoOcrDetectorReport(failedVideoOcr, metadata, scan.scanMode);
       }
 
       const videoMs = Date.now() - videoStart;
@@ -527,7 +576,7 @@ export class JobOrchestrator {
       const channelProfile = await this.storageRepo.channelProfiles.getProfile(scan.userId);
 
       const evidenceStart = Date.now();
-      const timeline = this.deps.policyIntelligenceEngine.generateEvidenceTimeline({
+      const evidenceInput = {
         scanId,
         metadata,
         scanMode: scan.scanMode,
@@ -541,10 +590,8 @@ export class JobOrchestrator {
         thumbnailInspectionError,
         channelProfile,
         isRescan: scan.isRescan,
-      });
-
-      checkLease();
-      await this.storageRepo.evidence.saveEvidence(scanId, timeline, leaseToken);
+      };
+      const timeline = this.deps.policyIntelligenceEngine.generateEvidenceTimeline(evidenceInput);
       const evidenceMs = Date.now() - evidenceStart;
 
       await this.sleep(300);
@@ -567,19 +614,7 @@ export class JobOrchestrator {
       }, leaseToken);
       const policyStart = Date.now();
       const report = this.deps.policyIntelligenceEngine.buildReport({
-        scanId,
-        metadata,
-        scanMode: scan.scanMode,
-        audioResult,
-        videoResult,
-        videoTitle: scan.videoTitle,
-        videoDescription: scan.videoDescription,
-        videoTags: scan.videoTags,
-        thumbnailMetadata,
-        thumbnailProvided,
-        thumbnailInspectionError,
-        channelProfile,
-        isRescan: scan.isRescan,
+        ...evidenceInput,
         benchmarkTimings: {
           totalProcessingSeconds: parseFloat(((Date.now() - startTime) / 1000).toFixed(2)),
           inspectionMs,
@@ -589,6 +624,13 @@ export class JobOrchestrator {
           policyReasoningMs: Date.now() - policyStart,
         }
       }, timeline);
+
+      const persistedEvidence = (Array.isArray(report.timeline) && report.timeline.length > 0)
+        ? report.timeline
+        : timeline;
+
+      checkLease();
+      await this.storageRepo.evidence.saveEvidence(scanId, persistedEvidence, leaseToken);
 
       checkLease();
       await this.storageRepo.scans.saveReport(scanId, report, leaseToken);
@@ -601,17 +643,27 @@ export class JobOrchestrator {
 
       const completedAt = new Date().toISOString();
 
+      const persistedFingerprints: FingerprintRecord[] = this.storageRepo.fingerprints
+        ? await this.storageRepo.fingerprints.getFingerprintsByScan(scanId, scan.userId)
+        : [];
+
       // If this is a re-scan, generate and save the comparison with parent scan
       let generatedComparison: ReScanComparison | null = null;
       let parentReport: RiskReport | null = null;
       let parentScan: ScanJob | null = null;
+      let parentFingerprints: FingerprintRecord[] | undefined;
       if (scan.parentScanId) {
         parentReport = await this.storageRepo.scans.getReport(scan.parentScanId);
         parentScan = await this.storageRepo.scans.getScan(scan.parentScanId);
         if (parentReport) {
+          if (parentScan && parentScan.userId === scan.userId && this.storageRepo.fingerprints) {
+            parentFingerprints = await this.storageRepo.fingerprints.getFingerprintsByScan(parentScan.id, scan.userId);
+          }
           const comparison = this.deps.policyIntelligenceEngine.generateComparison(parentReport, report, {
             originalScanRecord: parentScan || undefined,
             revisedScanRecord: { ...scan, metadata, status: 'COMPLETED' },
+            originalFingerprints: parentFingerprints,
+            revisedFingerprints: persistedFingerprints,
           });
           generatedComparison = comparison;
           checkLease();
@@ -621,17 +673,15 @@ export class JobOrchestrator {
 
       // Persist structured detection history linked to scan, fingerprints, and evidence
       if (this.storageRepo.detectionHistory) {
-        const persistedFingerprints = this.storageRepo.fingerprints
-          ? await this.storageRepo.fingerprints.getFingerprintsByScan(scanId, scan.userId)
-          : [];
         const historyEvents = buildDetectionHistoryEventsForScan({
           scan: { ...scan, metadata, status: 'COMPLETED', completedAt },
           report,
-          evidence: timeline,
+          evidence: persistedEvidence,
           fingerprints: persistedFingerprints,
           comparison: generatedComparison,
           parentReport,
           parentScan,
+          parentFingerprints,
         });
         if (historyEvents.length > 0) {
           checkLease();

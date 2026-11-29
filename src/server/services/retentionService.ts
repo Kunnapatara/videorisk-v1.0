@@ -402,13 +402,44 @@ export class RetentionService {
   private cleanupTemporaryArtifacts(tempCutoffMs: number, activeScanJobIds: Set<string>): number {
     let removed = 0;
 
-    // 4a. Stale files inside uploads/frames/* not tied to an active RUNNING scan
-    const framesDir = path.join(this.uploadDir, 'frames');
-    if (fs.existsSync(framesDir)) {
+    // 4a. Stale files inside uploads/frames/* and uploads/ocr_frames/* not tied to an active RUNNING scan
+    const cleanArtifactSubtree = (dirPath: string): void => {
       try {
-        const entries = fs.readdirSync(framesDir, { withFileTypes: true });
+        const subEntries = fs.readdirSync(dirPath, { withFileTypes: true });
+        for (const subEntry of subEntries) {
+          const subPath = path.join(dirPath, subEntry.name);
+          const subVal = validateSafeStoragePath(subPath, {
+            mustExist: false,
+            uploadDir: this.uploadDir,
+            env: this.env,
+          });
+          if (!subVal.isSafe) continue;
+
+          if (subEntry.isDirectory()) {
+            cleanArtifactSubtree(subVal.resolvedPath);
+            if (fs.readdirSync(subVal.resolvedPath).length === 0) {
+              fs.rmdirSync(subVal.resolvedPath);
+            }
+          } else if (subEntry.isFile()) {
+            const stat = fs.statSync(subVal.resolvedPath);
+            if (stat.mtimeMs < tempCutoffMs) {
+              this.unlinkFn(subVal.resolvedPath);
+              removed++;
+            }
+          }
+        }
+      } catch {
+        // Ignore temp dir errors
+      }
+    };
+
+    for (const artifactRootName of ['frames', 'ocr_frames']) {
+      const artifactRootDir = path.join(this.uploadDir, artifactRootName);
+      if (!fs.existsSync(artifactRootDir)) continue;
+      try {
+        const entries = fs.readdirSync(artifactRootDir, { withFileTypes: true });
         for (const entry of entries) {
-          const entryPath = path.join(framesDir, entry.name);
+          const entryPath = path.join(artifactRootDir, entry.name);
           const validation = validateSafeStoragePath(entryPath, {
             mustExist: false,
             uploadDir: this.uploadDir,
@@ -423,16 +454,7 @@ export class RetentionService {
             if (isActiveJobDir) continue;
 
             try {
-              const files = fs.readdirSync(validation.resolvedPath, { withFileTypes: true });
-              for (const f of files) {
-                if (!f.isFile()) continue;
-                const filePath = path.join(validation.resolvedPath, f.name);
-                const stat = fs.statSync(filePath);
-                if (stat.mtimeMs < tempCutoffMs) {
-                  this.unlinkFn(filePath);
-                  removed++;
-                }
-              }
+              cleanArtifactSubtree(validation.resolvedPath);
               if (fs.readdirSync(validation.resolvedPath).length === 0) {
                 fs.rmdirSync(validation.resolvedPath);
               }
@@ -452,7 +474,7 @@ export class RetentionService {
           }
         }
       } catch {
-        // Ignore unreadable frames dir
+        // Ignore unreadable artifact dir
       }
     }
 

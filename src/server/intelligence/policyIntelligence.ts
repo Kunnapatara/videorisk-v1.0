@@ -22,6 +22,11 @@ import { AudioAnalysisResult } from '../pipeline/audioProcessor';
 import { VideoAnalysisResult } from '../pipeline/videoProcessor';
 import { contextAnalyzer } from './contextAnalyzer';
 import { isProductionEnvironment } from '../config/environment';
+import {
+  evaluateFingerprintPair,
+  assessIssueResolutionWithFingerprints,
+  FingerprintComparisonResult,
+} from './fingerprintMatcher';
 
 export interface IntelligenceInput {
   scanId: string;
@@ -569,7 +574,13 @@ export class PolicyIntelligenceEngine {
         });
       }
 
-      if (thumbnailMetadata.extractedText && thumbnailMetadata.extractedText.length > 0) {
+      const thumbOcrStatus =
+        thumbnailMetadata.ocrAnalysisStatus ||
+        thumbnailMetadata.detectors?.thumbnail_ocr?.status;
+      const thumbOcrFailureReason =
+        thumbnailMetadata.detectors?.thumbnail_ocr?.failureReason;
+
+      if (thumbnailMetadata.extractedText && thumbnailMetadata.extractedText.trim().length > 0) {
         addItem({
           domain: 'thumbnail',
           start: 0,
@@ -578,13 +589,53 @@ export class PolicyIntelligenceEngine {
           type: 'thumbnail_text_detected',
           category: 'thumbnail_integrity',
           severity: 'info',
-          confidence: 0.88,
+          confidence: thumbnailMetadata.detectors?.thumbnail_ocr?.confidence ?? 0.88,
           confidenceLevel: 'HIGH',
           provenance: 'thumbnail_inspector:ocr',
           source: 'ocr_engine',
           label: 'ℹ️ Thumbnail Text Overlay Detected',
           details: `Extracted thumbnail text: "${thumbnailMetadata.extractedText}". Density ratio: ${thumbnailMetadata.textDensityRatio || 0}.`,
+          limitations: 'Local OCR extracted text tokens; visual clickbait cues and bounded contrast require human review.',
           recommendedAction: 'Ensure thumbnail text matches video topic and avoids sensational exaggeration.'
+        });
+      } else if (thumbOcrStatus === 'ANALYSIS_UNAVAILABLE') {
+        addItem({
+          domain: 'thumbnail',
+          start: 0,
+          end: 0,
+          assetLocation: 'Thumbnail visual elements',
+          type: 'thumbnail_ocr_unavailable',
+          category: 'thumbnail_integrity',
+          severity: 'warning',
+          confidence: null,
+          confidenceLevel: 'UNKNOWN',
+          uncertaintyReason: 'ANALYZER_UNAVAILABLE',
+          evidenceStatus: 'OBSERVED',
+          provenance: 'thumbnail_inspector:local_ocr_adapter',
+          source: 'thumbnail_inspector',
+          label: '🟡 Thumbnail OCR Unavailable',
+          details: thumbOcrFailureReason
+            ? `Thumbnail OCR failed or was unavailable (${thumbOcrFailureReason}). Thumbnail text could not be inspected.`
+            : 'Thumbnail OCR failed or was unavailable. Thumbnail text could not be inspected.',
+          limitations: 'Thumbnail text extraction and visual clickbait cues could not be verified automatically.',
+          recommendedAction: 'Review thumbnail text overlays manually before publishing.'
+        });
+      } else if (thumbOcrStatus === 'NO_SIGNAL_DETECTED') {
+        addItem({
+          domain: 'thumbnail',
+          start: 0,
+          end: 0,
+          assetLocation: 'Thumbnail visual elements',
+          type: 'thumbnail_visual_unassessed',
+          category: 'thumbnail_integrity',
+          severity: 'info',
+          confidence: 0.95,
+          confidenceLevel: 'HIGH',
+          provenance: 'thumbnail_inspector:local_ocr_adapter',
+          source: 'thumbnail_inspector',
+          label: 'ℹ️ Thumbnail OCR: No Legible Text Detected (Clickbait Not Assessed)',
+          details: 'Local thumbnail OCR completed and detected no legible text. Graphic clickbait and sensational visual cues are not assessed.',
+          recommendedAction: 'Ensure thumbnail imagery truthfully represents the video.'
         });
       } else {
         // Explicitly document visual content status
@@ -740,6 +791,20 @@ export class PolicyIntelligenceEngine {
       ) {
         incomplete.push('video_repeated_footage');
       }
+
+      const videoOcr = input.videoResult?.videoOcr;
+      const videoOcrDetector = input.videoResult?.detectors?.video_ocr;
+      const videoOcrStatus = videoOcr?.status || videoOcrDetector?.status;
+      const videoOcrExecStatus = videoOcr?.executionStatus || videoOcrDetector?.executionStatus;
+      if (
+        videoOcrStatus === 'ANALYSIS_UNAVAILABLE' ||
+        videoOcrStatus === 'INSUFFICIENT_EVIDENCE' ||
+        (videoOcrStatus as string) === 'ERROR' ||
+        videoOcrExecStatus === 'FAILED' ||
+        videoOcrExecStatus === 'UNAVAILABLE'
+      ) {
+        incomplete.push('video_ocr');
+      }
     }
 
     if (hasAudioStream) {
@@ -785,43 +850,53 @@ export class PolicyIntelligenceEngine {
     const incompleteCoreAnalyzers = this.getIncompleteCoreAnalyzers(input);
     const hasCoreFailures = incompleteCoreAnalyzers.length > 0;
 
-    // Ensure finalTimeline contains core_analyzer_unavailable items if incompleteCoreAnalyzers exist
+    // Ensure finalTimeline contains core_analyzer_unavailable items for every missing incompleteCoreAnalyzer
     const finalTimeline: EvidenceItem[] = [...timeline];
-    if (hasCoreFailures && !finalTimeline.some(t => t.type === 'core_analyzer_unavailable')) {
-      const allDet: Record<string, any> = {
-        ...(input.videoResult?.detectors || {}),
-        ...(input.audioResult?.detectors || {})
-      };
-      for (const detKey of incompleteCoreAnalyzers) {
-        const det = allDet[detKey];
-        const reasonSuffix = det?.failureReason ? `: ${det.failureReason}` : '';
-        const s = 0;
-        const e = dur;
-        finalTimeline.push({
-          id: `ev_${scanId}_fail_${detKey}`,
-          scanId,
-          domain: 'video_audio',
-          timestampStart: s,
-          timestampEnd: e,
-          timestampLabel: `${this.formatTimestamp(s)}–${this.formatTimestamp(e)}`,
-          assetLocation: `${this.formatTimestamp(s)}–${this.formatTimestamp(e)}`,
-          type: 'core_analyzer_unavailable',
-          category: 'original_contribution',
-          severity: 'warning',
-          confidence: 0.95,
-          confidenceLevel: 'HIGH',
-          uncertaintyReason: 'ANALYZER_UNAVAILABLE',
-          evidenceStatus: 'OBSERVED',
-          provenance: `analyzer:${detKey}`,
-          source: 'pipeline_integrity',
-          label: `🟡 Core Analyzer Unavailable: ${detKey}`,
-          details: `Required core media analysis could not be completed (${detKey}${reasonSuffix}). Automated verification cannot confirm absence of risk signals for this stream.`,
-          contextualInterpretation: 'Automated detectors were unavailable or failed during local media processing.',
-          limitations: 'Automated analysis was incomplete; human review required prior to publishing.',
-          recommendedAction: 'Manually review media for content integrity and policy compliance.'
-        });
+    if (hasCoreFailures) {
+      const existingUnavailableProv = new Set(
+        finalTimeline
+          .filter(t => t.type === 'core_analyzer_unavailable')
+          .map(t => t.provenance)
+      );
+      const missingCoreDetectors = incompleteCoreAnalyzers.filter(
+        detKey => !existingUnavailableProv.has(`analyzer:${detKey}`)
+      );
+      if (missingCoreDetectors.length > 0) {
+        const allDet: Record<string, any> = {
+          ...(input.videoResult?.detectors || {}),
+          ...(input.audioResult?.detectors || {})
+        };
+        for (const detKey of missingCoreDetectors) {
+          const det = allDet[detKey];
+          const reasonSuffix = det?.failureReason ? `: ${det.failureReason}` : '';
+          const s = 0;
+          const e = dur;
+          finalTimeline.push({
+            id: `ev_${scanId}_fail_${detKey}`,
+            scanId,
+            domain: 'video_audio',
+            timestampStart: s,
+            timestampEnd: e,
+            timestampLabel: `${this.formatTimestamp(s)}–${this.formatTimestamp(e)}`,
+            assetLocation: `${this.formatTimestamp(s)}–${this.formatTimestamp(e)}`,
+            type: 'core_analyzer_unavailable',
+            category: 'original_contribution',
+            severity: 'warning',
+            confidence: 0.95,
+            confidenceLevel: 'HIGH',
+            uncertaintyReason: 'ANALYZER_UNAVAILABLE',
+            evidenceStatus: 'OBSERVED',
+            provenance: `analyzer:${detKey}`,
+            source: 'pipeline_integrity',
+            label: `🟡 Core Analyzer Unavailable: ${detKey}`,
+            details: `Required core media analysis could not be completed (${detKey}${reasonSuffix}). Automated verification cannot confirm absence of risk signals for this stream.`,
+            contextualInterpretation: 'Automated detectors were unavailable or failed during local media processing.',
+            limitations: 'Automated analysis was incomplete; human review required prior to publishing.',
+            recommendedAction: 'Manually review media for content integrity and policy compliance.'
+          });
+        }
+        finalTimeline.sort((a, b) => a.timestampStart - b.timestampStart);
       }
-      finalTimeline.sort((a, b) => a.timestampStart - b.timestampStart);
     }
 
     const highWarnings = finalTimeline.filter(t => t.severity === 'high');
@@ -981,7 +1056,83 @@ export class PolicyIntelligenceEngine {
         }
 
         // Situation 3 & 4: Thumbnail was supplied and supported technical properties were assessed
-        const hasWarning = timeline.some(t => t.domain === 'thumbnail' && t.severity === 'warning');
+        const thumbWarnings = timeline.filter(t => t.domain === 'thumbnail' && t.severity === 'warning');
+        const hasWarning = thumbWarnings.length > 0;
+        const hasGeometryOrSizeWarning = thumbWarnings.some(t => t.type !== 'thumbnail_ocr_unavailable');
+        const thumbOcrStatus =
+          thumbnailMetadata.ocrAnalysisStatus ||
+          thumbnailMetadata.detectors?.thumbnail_ocr?.status;
+        const thumbOcrFailureReason =
+          thumbnailMetadata.detectors?.thumbnail_ocr?.failureReason;
+        const hasExtractedText = Boolean(
+          thumbnailMetadata.extractedText && thumbnailMetadata.extractedText.trim().length > 0
+        );
+
+        if (thumbOcrStatus === 'ANALYSIS_UNAVAILABLE') {
+          return {
+            domain: 'thumbnail' as const,
+            domainLabel: 'Thumbnail Analysis',
+            status: hasGeometryOrSizeWarning ? ('REVIEW_RECOMMENDED' as const) : ('ANALYSIS_UNAVAILABLE' as const),
+            summary: `Image inspected (${thumbnailMetadata.width}x${thumbnailMetadata.height}, ${thumbnailMetadata.aspectRatio}), but thumbnail OCR failed or was unavailable${thumbOcrFailureReason ? ` (${thumbOcrFailureReason})` : ''}.`,
+            findingsCount: thumbWarnings.length,
+            confidence: 'LOW' as const,
+            limitations: 'Technical dimensions verified, but local thumbnail OCR execution was unavailable and clickbait detection is not assessed.',
+            details: {
+              technicalPropertiesAssessed: true,
+              technicalInspection: hasGeometryOrSizeWarning ? 'REVIEW_RECOMMENDED' : 'NO_MAJOR_RISK_SIGNALS_DETECTED',
+              visualAnalysisStatus: 'ANALYSIS_UNAVAILABLE',
+              ocrAnalysisStatus: 'ANALYSIS_UNAVAILABLE',
+              visualOcrAssessed: false,
+              ocrFailureReason: thumbOcrFailureReason,
+              clickbaitAssessed: false,
+            }
+          };
+        }
+
+        if (hasExtractedText || thumbOcrStatus === 'DETECTED') {
+          return {
+            domain: 'thumbnail' as const,
+            domainLabel: 'Thumbnail Analysis',
+            status: (hasWarning || thumbnailMetadata.visualAnalysisStatus === 'REVIEW_RECOMMENDED')
+              ? ('REVIEW_RECOMMENDED' as const)
+              : ('NO_MAJOR_RISK_SIGNALS_DETECTED' as const),
+            summary: `Image inspected (${thumbnailMetadata.width}x${thumbnailMetadata.height}, ${thumbnailMetadata.aspectRatio}). Thumbnail text extracted via OCR; sensational clickbait cues remain unassessed.`,
+            findingsCount: thumbWarnings.length,
+            confidence: 'MEDIUM' as const,
+            limitations: 'Validates file format, resolution, size, aspect ratio, and local OCR text extraction; clickbait detection is not assessed.',
+            details: {
+              technicalPropertiesAssessed: true,
+              technicalInspection: hasGeometryOrSizeWarning ? 'REVIEW_RECOMMENDED' : 'NO_MAJOR_RISK_SIGNALS_DETECTED',
+              visualAnalysisStatus: thumbnailMetadata.visualAnalysisStatus || 'REVIEW_RECOMMENDED',
+              ocrAnalysisStatus: 'DETECTED',
+              visualOcrAssessed: true,
+              extractedText: thumbnailMetadata.extractedText,
+              textDensityRatio: thumbnailMetadata.textDensityRatio,
+              clickbaitAssessed: false,
+            }
+          };
+        }
+
+        if (thumbOcrStatus === 'NO_SIGNAL_DETECTED') {
+          return {
+            domain: 'thumbnail' as const,
+            domainLabel: 'Thumbnail Analysis',
+            status: hasWarning ? ('REVIEW_RECOMMENDED' as const) : ('NOT_ASSESSED' as const),
+            summary: `Image inspected (${thumbnailMetadata.width}x${thumbnailMetadata.height}, ${thumbnailMetadata.aspectRatio}). Format verified and OCR detected no legible text; graphic and clickbait cues not assessed.`,
+            findingsCount: thumbWarnings.length,
+            confidence: hasWarning ? ('HIGH' as const) : ('MEDIUM' as const),
+            limitations: 'Validates file format, resolution, size, aspect ratio, and local OCR text scan; clickbait detection is not assessed.',
+            details: {
+              technicalPropertiesAssessed: true,
+              technicalInspection: hasGeometryOrSizeWarning ? 'REVIEW_RECOMMENDED' : 'NO_MAJOR_RISK_SIGNALS_DETECTED',
+              visualAnalysisStatus: 'NOT_ASSESSED',
+              ocrAnalysisStatus: 'NO_SIGNAL_DETECTED',
+              visualOcrAssessed: true,
+              clickbaitAssessed: false,
+            }
+          };
+        }
+
         return {
           domain: 'thumbnail' as const,
           domainLabel: 'Thumbnail Analysis',
@@ -989,13 +1140,14 @@ export class PolicyIntelligenceEngine {
             ? ('REVIEW_RECOMMENDED' as const) 
             : ('NOT_ASSESSED' as const),
           summary: `Image inspected (${thumbnailMetadata.width}x${thumbnailMetadata.height}, ${thumbnailMetadata.aspectRatio}). Format and framing verified; visual text & clickbait cues not assessed.`,
-          findingsCount: timeline.filter(t => t.domain === 'thumbnail' && t.severity !== 'info').length,
+          findingsCount: thumbWarnings.length,
           confidence: hasWarning ? ('HIGH' as const) : ('LOW' as const),
           limitations: 'Validates file format, resolution, size, and aspect ratio; visual text OCR and clickbait detection are not assessed.',
           details: {
             technicalPropertiesAssessed: true,
             technicalInspection: hasWarning ? 'REVIEW_RECOMMENDED' : 'NO_MAJOR_RISK_SIGNALS_DETECTED',
             visualAnalysisStatus: 'NOT_ASSESSED',
+            ocrAnalysisStatus: thumbOcrStatus || 'NOT_ASSESSED',
             visualOcrAssessed: false,
             clickbaitAssessed: false,
           }
@@ -1182,7 +1334,7 @@ export interface ComparisonOptions {
    * 1. Stable issue ID (if present and non-empty)
    * 2. Domain + Category + semantic match (same policy area, location / timestamp within threshold, or exact label)
    */
-  private issuesMatch(a: TopIssue, b: TopIssue): boolean {
+  private issuesMatch(a: TopIssue, b: TopIssue, temporalOffsetSeconds: number = 0): boolean {
     if (a.id && b.id && a.id === b.id) {
       return true;
     }
@@ -1209,13 +1361,15 @@ export interface ComparisonOptions {
 
     // Timestamp proximity ONLY applies to video_audio domain where time actually represents media intervals
     if (a.domain === 'video_audio') {
-      const closeTimestamp = typeof a.timestampSeconds === 'number' && typeof b.timestampSeconds === 'number'
-        && Math.abs(a.timestampSeconds - b.timestampSeconds) <= 5;
-      
-      if (samePolicyArea && (sameWhere || closeTimestamp)) {
+      const aTs = typeof a.timestampSeconds === 'number' ? a.timestampSeconds : this.getFindingTimeSpan(a).start;
+      const bTs = typeof b.timestampSeconds === 'number' ? b.timestampSeconds : this.getFindingTimeSpan(b).start;
+      const closeTimestamp = Math.abs((aTs + temporalOffsetSeconds) - bTs) <= 5;
+      const effectiveSameWhere = Math.abs(temporalOffsetSeconds) <= 2.5 ? sameWhere : false;
+
+      if (samePolicyArea && (effectiveSameWhere || closeTimestamp)) {
         const aPrefix = a.what.split(':')[0].trim();
         const bPrefix = b.what.split(':')[0].trim();
-        if (a.type && b.type ? a.type === b.type : (aPrefix === bPrefix || sameWhere)) {
+        if (a.type && b.type ? a.type === b.type : (aPrefix === bPrefix || effectiveSameWhere)) {
           return true;
         }
       }
@@ -1469,7 +1623,8 @@ export interface ComparisonOptions {
     originalReport: RiskReport,
     revisedReport: RiskReport,
     options?: ComparisonOptions,
-    origIssue?: TopIssue
+    origIssue?: TopIssue,
+    precomputedFpResult?: FingerprintComparisonResult
   ): { verifiable: boolean; reason?: string; detectorVersionMatch?: boolean } {
     // 1. Revised scan failure / incomplete check
     if (options?.isRevisedFailed) {
@@ -1484,6 +1639,16 @@ export interface ComparisonOptions {
     if (options?.revisedScanRecord?.error) {
       return { verifiable: false, reason: `revised scan error: ${options.revisedScanRecord.error}`, detectorVersionMatch: false };
     }
+
+    const fpResult =
+      precomputedFpResult ??
+      evaluateFingerprintPair(
+        options?.originalFingerprints,
+        options?.revisedFingerprints,
+        options?.originalScanRecord?.metadata,
+        options?.revisedScanRecord?.metadata
+      );
+    let fpAssessment: { verifiable: boolean; reason?: string; excisionConfirmed?: boolean } | null = null;
 
     // 1b. Revised scan media validity check
     if (domain === 'video_audio') {
@@ -1514,12 +1679,26 @@ export interface ComparisonOptions {
         }
 
         const { start: findingStart, end: findingEnd } = this.getFindingTimeSpan(origIssue);
-        const targetTimestamp = findingEnd > findingStart ? findingEnd : (typeof origIssue?.timestampSeconds === 'number' ? origIssue.timestampSeconds : findingStart);
-        if (targetTimestamp > 0 && typeof revMeta.durationSeconds === 'number' && revMeta.durationSeconds < targetTimestamp) {
-          return { verifiable: false, reason: `revised scan media duration (${revMeta.durationSeconds}s) is shorter than baseline issue timestamp (${targetTimestamp}s)`, detectorVersionMatch: false };
+        if (fpResult.fingerprintsAvailable) {
+          fpAssessment = assessIssueResolutionWithFingerprints({
+            fpResult,
+            findingModality: this.classifyMediaFindingDomain(origIssue),
+            findingStart,
+            findingEnd,
+            origDuration: options?.originalScanRecord?.metadata?.durationSeconds,
+            revDuration: revMeta.durationSeconds,
+          });
         }
-        if (targetTimestamp === 0 && findingEnd > 0 && typeof revMeta.durationSeconds === 'number' && revMeta.durationSeconds < findingEnd) {
-          return { verifiable: false, reason: `revised scan media duration (${revMeta.durationSeconds}s) is shorter than baseline issue timestamp (${findingEnd}s)`, detectorVersionMatch: false };
+
+        const targetTimestamp = findingEnd > findingStart ? findingEnd : (typeof origIssue?.timestampSeconds === 'number' ? origIssue.timestampSeconds : findingStart);
+        const allowTargetedExcision = Boolean(fpAssessment?.verifiable && fpAssessment?.excisionConfirmed);
+        if (!allowTargetedExcision) {
+          if (targetTimestamp > 0 && typeof revMeta.durationSeconds === 'number' && revMeta.durationSeconds < targetTimestamp) {
+            return { verifiable: false, reason: `revised scan media duration (${revMeta.durationSeconds}s) is shorter than baseline issue timestamp (${targetTimestamp}s)`, detectorVersionMatch: false };
+          }
+          if (targetTimestamp === 0 && findingEnd > 0 && typeof revMeta.durationSeconds === 'number' && revMeta.durationSeconds < findingEnd) {
+            return { verifiable: false, reason: `revised scan media duration (${revMeta.durationSeconds}s) is shorter than baseline issue timestamp (${findingEnd}s)`, detectorVersionMatch: false };
+          }
         }
 
         // Identical media file check: byte-for-byte identical files cannot resolve media-level defects
@@ -1712,6 +1891,27 @@ export interface ComparisonOptions {
           };
         }
 
+        if (domain === 'video_audio' && fpResult.fingerprintsAvailable) {
+          if (!fpAssessment) {
+            const { start: findingStart, end: findingEnd } = this.getFindingTimeSpan(origIssue);
+            fpAssessment = assessIssueResolutionWithFingerprints({
+              fpResult,
+              findingModality: this.classifyMediaFindingDomain(origIssue),
+              findingStart,
+              findingEnd,
+              origDuration: options?.originalScanRecord?.metadata?.durationSeconds,
+              revDuration: options?.revisedScanRecord?.metadata?.durationSeconds,
+            });
+          }
+          if (!fpAssessment.verifiable) {
+            return {
+              verifiable: false,
+              reason: fpAssessment.reason || fpResult.summary,
+              detectorVersionMatch: versionMatch
+            };
+          }
+        }
+
         return { verifiable: true, detectorVersionMatch: versionMatch };
       }
     }
@@ -1738,11 +1938,25 @@ export interface ComparisonOptions {
     const remainingIssues: string[] = [];
     const notVerifiedIssues: string[] = [];
 
-    // Map each baseline issue to matching revised issues
+    const fpResult = evaluateFingerprintPair(
+      options?.originalFingerprints,
+      options?.revisedFingerprints,
+      options?.originalScanRecord?.metadata,
+      options?.revisedScanRecord?.metadata
+    );
+    const verifiedOffset =
+      fpResult.fingerprintsAvailable &&
+      fpResult.versionCompatible &&
+      fpResult.status !== 'UNRELATED_MEDIA' &&
+      fpResult.status !== 'MISSING_OR_CORRUPTED'
+        ? fpResult.detectedOffsetSeconds
+        : 0;
+
+    // Map each baseline issue to matching revised issues (accounting for verified fingerprint temporal offset)
     const origToRevMatches: number[][] = origIssues.map(origIssue => {
       const matches: number[] = [];
       revIssues.forEach((revIssue, revIdx) => {
-        if (this.issuesMatch(origIssue, revIssue)) {
+        if (this.issuesMatch(origIssue, revIssue, verifiedOffset)) {
           matches.push(revIdx);
         }
       });
@@ -1753,7 +1967,7 @@ export interface ComparisonOptions {
     const revToOrigMatches: number[][] = revIssues.map((revIssue, revIdx) => {
       const matches: number[] = [];
       origIssues.forEach((origIssue, origIdx) => {
-        if (this.issuesMatch(origIssue, revIssue)) {
+        if (this.issuesMatch(origIssue, revIssue, verifiedOffset)) {
           matches.push(origIdx);
         }
       });
@@ -1768,7 +1982,7 @@ export interface ComparisonOptions {
 
       if (matchingRevIndices.length === 0) {
         // No match in revised scan: check if resolution is verifiable
-        const verification = this.canVerifyResolution(origIssue.domain, originalReport, revisedReport, options, origIssue);
+        const verification = this.canVerifyResolution(origIssue.domain, originalReport, revisedReport, options, origIssue, fpResult);
         if (verification.verifiable) {
           resolvedIssues.push(origIssue.what);
         } else {
@@ -1823,7 +2037,7 @@ export interface ComparisonOptions {
       improvements.push(`${resolvedIssues.length} prior risk signal(s) verifiably resolved with evidence`);
     }
 
-    // Media version identity tracking via SHA-256
+    // Media version identity tracking via SHA-256 & perceptual fingerprints
     const origSha = options?.originalScanRecord?.metadata?.sha256;
     const revSha = options?.revisedScanRecord?.metadata?.sha256;
     const isValidSha = (h?: string): boolean => typeof h === 'string' && /^[a-fA-F0-9]{64}$/.test(h.trim());
@@ -1835,20 +2049,30 @@ export interface ComparisonOptions {
       ? (isIdenticalMedia ? 'IDENTICAL' : 'DIFFERENT')
       : 'UNVERIFIED';
 
-    const mediaIdentity = (origSha || revSha || options?.originalScanRecord?.metadata || options?.revisedScanRecord?.metadata) ? {
+    const mediaIdentity = (origSha || revSha || options?.originalScanRecord?.metadata || options?.revisedScanRecord?.metadata || fpResult.fingerprintsAvailable) ? {
       originalSha256: origSha,
       revisedSha256: revSha,
       isIdenticalMedia,
-      comparisonStatus
+      comparisonStatus,
+      fingerprintVerificationStatus: fpResult.status,
+      detectedOffsetSeconds: fpResult.fingerprintsAvailable ? fpResult.detectedOffsetSeconds : undefined,
+      visualMatchedRatio: fpResult.visualMatchedRatio,
+      audioMatchedRatio: fpResult.audioMatchedRatio,
+      crossModalDisagreement: fpResult.crossModalDisagreement,
+      fingerprintSummary: fpResult.fingerprintsAvailable ? fpResult.summary : undefined,
     } : undefined;
 
     if (mediaIdentity) {
       if (hasBothHashes) {
         if (isIdenticalMedia) {
           improvements.push('Note: Re-scan analyzed an identical media file version (matching SHA-256).');
+        } else if (fpResult.fingerprintsAvailable) {
+          improvements.push(`Media fingerprint verification: ${fpResult.status} — ${fpResult.summary}`);
         } else {
           improvements.push('Verified revised media file version (different SHA-256). Note: SHA-256 establishes file identity only; it does not verify visual content changes, originality, or copyright clearance.');
         }
+      } else if (fpResult.fingerprintsAvailable) {
+        improvements.push(`Media fingerprint verification: ${fpResult.status} — ${fpResult.summary}`);
       } else {
         improvements.push('Note: Media SHA-256 identity comparison unverified (hash missing on one version).');
       }

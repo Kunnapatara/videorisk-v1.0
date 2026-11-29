@@ -47,8 +47,10 @@ import {
 } from '../services/analyticsSanitizer';
 import { isVerifiedOwnerUser } from '../services/ownerAuth';
 import {
+  EVIDENCE_INTEGRITY_HASH_VERSION,
   computeEvidenceIntegritySha256,
-  deriveEvidenceStage
+  deriveEvidenceStage,
+  evaluateEvidenceIntegrity
 } from '../services/intelligenceRepositoryService';
 
 export interface RateLimitStatus {
@@ -171,7 +173,7 @@ export interface IFingerprintRepository {
 
 export interface IEvidenceRepository {
   saveEvidence(scanId: string, items: EvidenceItem[], leaseToken?: LeaseFencingToken): Promise<void>;
-  getEvidence(scanId: string): Promise<EvidenceItem[]>;
+  getEvidence(scanId: string): Promise<PersistedEvidenceRecord[]>;
   getEvidenceForUser(scanId: string, userId: string): Promise<PersistedEvidenceRecord[]>;
   queryEvidence(userId: string, options?: EvidenceQueryOptions): Promise<PersistedEvidenceRecord[]>;
 }
@@ -287,7 +289,7 @@ export class InMemoryStorageRepository implements IStorageRepository {
     jobQueue: Record<string, JobQueueRecord>;
     reports: Record<string, RiskReport>;
     evidence: Record<string, EvidenceItem[]>;
-    evidenceMeta: Record<string, { userId: string; stage: string; integritySha256: string; createdAt: string; updatedAt: string }>;
+    evidenceMeta: Record<string, { userId: string; stage: string; integritySha256: string | null; integrityHashVersion?: number | null; createdAt: string; updatedAt: string }>;
     fingerprints: Record<string, FingerprintRecord>;
     detectionHistory: DetectionHistoryEvent[];
     comparisons: Record<string, ReScanComparison>;
@@ -828,9 +830,18 @@ export class InMemoryStorageRepository implements IStorageRepository {
             delete state.fingerprints[fpId];
           }
         }
-        state.detectionHistory = (state.detectionHistory || []).filter(
-          (dh) => dh.userId !== userId && !userScanIds.has(dh.scanId)
-        );
+        state.detectionHistory = (state.detectionHistory || [])
+          .filter((dh) => dh.userId !== userId && !userScanIds.has(dh.scanId))
+          .map((dh) => ({
+            ...dh,
+            parentScanId: dh.parentScanId && userScanIds.has(dh.parentScanId) ? null : dh.parentScanId,
+            comparisonScanId: dh.comparisonScanId && userScanIds.has(dh.comparisonScanId) ? null : dh.comparisonScanId,
+          }));
+        for (const s of Object.values(state.scans || {})) {
+          if (s.parentScanId && userScanIds.has(s.parentScanId)) {
+            s.parentScanId = undefined;
+          }
+        }
         // Clean up any comparisons where deleted scans appeared as originalScanId
         for (const [revId, comp] of Object.entries(state.comparisons || {})) {
           if (userScanIds.has(comp.originalScanId) || userScanIds.has(comp.revisedScanId)) {
@@ -1025,14 +1036,29 @@ export class InMemoryStorageRepository implements IStorageRepository {
         delete state.scans[id];
         delete state.reports[id];
         delete state.evidence[id];
-        delete state.comparisons[id];
         delete state.jobQueue[id];
+        for (const [revId, comp] of Object.entries(state.comparisons || {})) {
+          if (revId === id || comp.originalScanId === id || comp.revisedScanId === id) {
+            delete state.comparisons[revId];
+          }
+        }
+        for (const childScan of Object.values(state.scans || {})) {
+          if (childScan.parentScanId === id) {
+            childScan.parentScanId = undefined;
+          }
+        }
         for (const [fpId, fp] of Object.entries(state.fingerprints || {})) {
           if (fp.scanId === id) {
             delete state.fingerprints[fpId];
           }
         }
-        state.detectionHistory = (state.detectionHistory || []).filter((dh) => dh.scanId !== id);
+        state.detectionHistory = (state.detectionHistory || [])
+          .filter((dh) => dh.scanId !== id)
+          .map((dh) => ({
+            ...dh,
+            parentScanId: dh.parentScanId === id ? null : dh.parentScanId,
+            comparisonScanId: dh.comparisonScanId === id ? null : dh.comparisonScanId,
+          }));
         // Clean up or invalidate derived channel intelligence records
         for (const [recId, rec] of Object.entries(state.channelIntelligence || {})) {
           if (rec.sourceScanIds && rec.sourceScanIds.includes(id)) {
@@ -1057,6 +1083,37 @@ export class InMemoryStorageRepository implements IStorageRepository {
       });
     }
   };
+
+  private buildVerifiedInMemoryEvidenceRecord(
+    item: EvidenceItem,
+    scanId: string,
+    ownerUserId: string,
+    fallbackCreatedAt: string
+  ): PersistedEvidenceRecord {
+    const meta = this.state.evidenceMeta?.[item.id];
+    const storedHash =
+      typeof meta?.integritySha256 === 'string' && meta.integritySha256.trim().length > 0
+        ? meta.integritySha256.trim()
+        : null;
+    const baseRecord: PersistedEvidenceRecord = {
+      ...item,
+      scanId: item.scanId || scanId,
+      userId: meta?.userId || ownerUserId,
+      stage: meta?.stage || deriveEvidenceStage(item),
+      integritySha256: storedHash,
+      integrityHashVersion: meta?.integrityHashVersion ?? (storedHash ? EVIDENCE_INTEGRITY_HASH_VERSION : null),
+      createdAt: meta?.createdAt || fallbackCreatedAt,
+      updatedAt: meta?.updatedAt || fallbackCreatedAt,
+    };
+    const integrity = evaluateEvidenceIntegrity(baseRecord, { expectedScanId: scanId });
+    return {
+      ...baseRecord,
+      integrityHashVersion: integrity.integrityHashVersion,
+      integrityVerified: integrity.integrityVerified,
+      integrityStatus: integrity.integrityStatus,
+      ...(integrity.integrityReason ? { integrityReason: integrity.integrityReason } : {}),
+    };
+  }
 
   public evidence: IEvidenceRepository = {
     saveEvidence: async (scanId: string, items: EvidenceItem[], leaseToken?: LeaseFencingToken) => {
@@ -1083,6 +1140,7 @@ export class InMemoryStorageRepository implements IStorageRepository {
             userId: scan.userId,
             stage: deriveEvidenceStage(normalized),
             integritySha256: computeEvidenceIntegritySha256(normalized),
+            integrityHashVersion: EVIDENCE_INTEGRITY_HASH_VERSION,
             createdAt: state.evidenceMeta[normalized.id]?.createdAt || now,
             updatedAt: now,
           };
@@ -1090,26 +1148,26 @@ export class InMemoryStorageRepository implements IStorageRepository {
         state.evidence[scanId] = normalizedItems;
       });
     },
-    getEvidence: async (scanId: string) => {
-      return this.state.evidence[scanId] || [];
+    getEvidence: async (scanId: string): Promise<PersistedEvidenceRecord[]> => {
+      const scan = this.state.scans[scanId];
+      const items = this.state.evidence[scanId] || [];
+      return items.map((item) =>
+        this.buildVerifiedInMemoryEvidenceRecord(
+          item,
+          scanId,
+          scan?.userId || '',
+          scan?.createdAt || new Date().toISOString()
+        )
+      );
     },
     getEvidenceForUser: async (scanId: string, userId: string): Promise<PersistedEvidenceRecord[]> => {
       if (!userId || !userId.trim()) return [];
       const scan = this.state.scans[scanId];
       if (!scan || scan.userId !== userId) return [];
       const items = this.state.evidence[scanId] || [];
-      return items.map((item) => {
-        const meta = this.state.evidenceMeta?.[item.id];
-        return {
-          ...item,
-          scanId,
-          userId: scan.userId,
-          stage: meta?.stage || deriveEvidenceStage(item),
-          integritySha256: meta?.integritySha256 || computeEvidenceIntegritySha256({ ...item, scanId }),
-          createdAt: meta?.createdAt || scan.createdAt,
-          updatedAt: meta?.updatedAt || scan.createdAt,
-        };
-      });
+      return items.map((item) =>
+        this.buildVerifiedInMemoryEvidenceRecord(item, scanId, scan.userId, scan.createdAt)
+      );
     },
     queryEvidence: async (userId: string, options: EvidenceQueryOptions = {}): Promise<PersistedEvidenceRecord[]> => {
       if (!userId || !userId.trim()) return [];
@@ -1121,21 +1179,17 @@ export class InMemoryStorageRepository implements IStorageRepository {
         if (options.scanId && scan.id !== options.scanId) continue;
         const items = this.state.evidence[scan.id] || [];
         for (const item of items) {
-          const meta = this.state.evidenceMeta?.[item.id];
-          const stage = meta?.stage || deriveEvidenceStage(item);
+          const verifiedRecord = this.buildVerifiedInMemoryEvidenceRecord(
+            item,
+            scan.id,
+            scan.userId,
+            scan.createdAt
+          );
           const status = item.evidenceStatus || 'OBSERVED';
           if (options.domain && item.domain !== options.domain) continue;
           if (options.evidenceStatus && status !== options.evidenceStatus) continue;
-          if (options.stage && stage !== options.stage) continue;
-          records.push({
-            ...item,
-            scanId: scan.id,
-            userId: scan.userId,
-            stage,
-            integritySha256: meta?.integritySha256 || computeEvidenceIntegritySha256({ ...item, scanId: scan.id }),
-            createdAt: meta?.createdAt || scan.createdAt,
-            updatedAt: meta?.updatedAt || scan.createdAt,
-          });
+          if (options.stage && verifiedRecord.stage !== options.stage) continue;
+          records.push(verifiedRecord);
         }
       }
       return records.slice(offset, offset + limit);

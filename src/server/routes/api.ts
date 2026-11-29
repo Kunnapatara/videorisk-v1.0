@@ -28,6 +28,7 @@ import {
   cleanupScanFrameDirectories,
   cleanupMediaPaths,
 } from '../services/mediaCleanupService';
+import { sanitizeEvidenceRecordForApi } from '../services/intelligenceRepositoryService';
 import { executePermanentAccountDeletion } from '../services/accountDeletionService';
 import {
   isProductionEnvironment,
@@ -3049,7 +3050,8 @@ apiRouter.get('/scans/:id/evidence', async (req: Request, res: Response) => {
     if (scan.userId !== user.id) {
       return res.status(403).json({ error: 'Access denied: Evidence belongs to another user.' });
     }
-    const evidence = await storage.evidence.getEvidence(req.params.id);
+    const rawEvidence = await storage.evidence.getEvidenceForUser(req.params.id, user.id);
+    const evidence = rawEvidence.map(sanitizeEvidenceRecordForApi);
     res.json(evidence);
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to retrieve evidence.' });
@@ -3119,13 +3121,14 @@ apiRouter.get('/evidence', async (req: Request, res: Response) => {
       ? Number(req.query.offset.trim())
       : 0;
 
-    const evidence = await storage.evidence.queryEvidence(user.id, {
+    const rawEvidence = await storage.evidence.queryEvidence(user.id, {
       scanId,
       domain,
       evidenceStatus,
       limit,
       offset,
     });
+    const evidence = rawEvidence.map(sanitizeEvidenceRecordForApi);
     res.json({ count: evidence.length, evidence });
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to retrieve evidence records.' });
@@ -3636,7 +3639,7 @@ apiRouter.delete('/scans/:id', async (req: Request, res: Response) => {
   }
 });
 
-// 16. Secure Upload Deletion (Workstream 14)
+// 16. Secure Upload Deletion (Workstream 14 / Phase 2B E4)
 apiRouter.delete('/uploads/:fileId', async (req: Request, res: Response) => {
   try {
     const user = await requireAuth(req, res);
@@ -3650,21 +3653,67 @@ apiRouter.delete('/uploads/:fileId', async (req: Request, res: Response) => {
       return res.status(403).json({ error: 'Access denied: Cannot delete file belonging to another user.' });
     }
 
-    if (isSafeUploadPath(upload.filePath) && fs.existsSync(upload.filePath)) {
+    const pathValidation = validateSafeStoragePath(upload.filePath, { mustExist: false });
+    if (!pathValidation.isSafe) {
+      return res.status(400).json({ error: 'Invalid upload storage path.' });
+    }
+    const resolvedUploadPath = pathValidation.resolvedPath;
+
+    const allScans = await storage.scans.getAllScans();
+    const referencingScans = allScans.filter((scan) => {
+      const vp = scan.videoPath ? path.resolve(scan.videoPath) : '';
+      const pp = scan.proxyPath ? path.resolve(scan.proxyPath) : '';
+      const tp = scan.thumbnailPath ? path.resolve(scan.thumbnailPath) : '';
+      return vp === resolvedUploadPath || pp === resolvedUploadPath || tp === resolvedUploadPath;
+    });
+
+    const activeTerminalStatuses = new Set(['COMPLETED', 'FAILED', 'CLEANUP_PENDING']);
+    for (const scan of referencingScans) {
+      const job = await storage.queue.getJobByScanId(scan.id);
+      const jobActive = Boolean(job && (job.status === 'QUEUED' || job.status === 'RUNNING' || job.status === 'RETRYABLE'));
+      const scanActive = !activeTerminalStatuses.has(scan.status);
+      if (jobActive || scanActive) {
+        return res.status(409).json({
+          error: 'Cannot delete upload while a scan referencing this file is active.',
+        });
+      }
+    }
+
+    let sharedOutsideUploadRecord = referencingScans.length > 0 || isTrustedPublicMedia(resolvedUploadPath);
+    if (!sharedOutsideUploadRecord && storage.uploads.listUploads) {
+      const allUploads = await storage.uploads.listUploads();
+      sharedOutsideUploadRecord = allUploads.some(
+        (u) => u.fileId !== upload.fileId && u.filePath && path.resolve(u.filePath) === resolvedUploadPath
+      );
+    }
+
+    let fileRemovedFromDisk = false;
+    if (!sharedOutsideUploadRecord && fs.existsSync(resolvedUploadPath)) {
       try {
-        fs.unlinkSync(upload.filePath);
-      } catch (e) {
-        console.warn('[Storage] Failed to unlink upload file:', e);
+        fs.unlinkSync(resolvedUploadPath);
+        fileRemovedFromDisk = true;
+      } catch (e: any) {
+        console.error('[Storage] Failed to unlink upload file:', e?.code || e?.message || 'Unknown error');
+        return res.status(500).json({ error: 'Failed to remove uploaded file from storage.' });
       }
     }
 
     const deleted = await storage.uploads.deleteUpload(req.params.fileId);
+    if (!deleted) {
+      return res.status(500).json({ error: 'Failed to remove upload metadata record.' });
+    }
+
     res.json({
-      success: deleted,
+      success: true,
       fileId: req.params.fileId,
-      message: 'Uploaded file securely removed from storage.'
+      fileRemoved: fileRemovedFromDisk,
+      sharedMediaPreserved: sharedOutsideUploadRecord,
+      message: sharedOutsideUploadRecord
+        ? 'Upload record removed; shared media file preserved for existing scans.'
+        : 'Uploaded file securely removed from storage.',
     });
   } catch (err: any) {
+    console.error('[Storage] Unexpected error deleting upload:', err?.message || 'Unknown error');
     res.status(500).json({ error: 'Failed to delete upload.' });
   }
 });

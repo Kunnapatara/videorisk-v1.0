@@ -17,6 +17,13 @@ import {
 } from '../../types';
 import { storage, IStorageRepository } from '../storage';
 import { policyIntelligenceEngine, PolicyIntelligenceEngine } from './policyIntelligence';
+import {
+  hexToBits,
+  compareFrameSignatures,
+  compareAudioChunkSignatures,
+} from './fingerprintMatcher';
+
+export { hexToBits, compareFrameSignatures, compareAudioChunkSignatures };
 
 export function countDistinctOccurrences(
   comparisons: CrossVideoComparisonItem[],
@@ -56,112 +63,10 @@ export function countDistinctOccurrences(
 export const MANDATORY_COVERAGE_STATEMENT = 
   'Channel insights are based only on videos uploaded and analyzed in your VideoRisk account. This is not a complete audit of all videos on your YouTube channel.';
 
-export function hexToBits(hex: string): boolean[] {
-  const bits: boolean[] = [];
-  for (let i = 0; i < hex.length; i++) {
-    const val = parseInt(hex[i], 16);
-    bits.push((val & 8) !== 0);
-    bits.push((val & 4) !== 0);
-    bits.push((val & 2) !== 0);
-    bits.push((val & 1) !== 0);
-  }
-  return bits;
-}
-
 export function formatTime(seconds: number): string {
   const mins = Math.floor(seconds / 60);
   const secs = Math.floor(seconds % 60);
   return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-}
-
-export function compareFrameSignatures(
-  f1: StoredVisualSignature, 
-  f2: StoredVisualSignature
-): { isMatch: boolean; similarity: number } {
-  // Color similarity
-  const colorDiff = (
-    Math.abs(f1.meanR - f2.meanR) +
-    Math.abs(f1.meanG - f2.meanG) +
-    Math.abs(f1.meanB - f2.meanB)
-  ) / (3 * 255);
-  const colorSim = Math.max(0, 1 - colorDiff);
-
-  // Flat frame handling (solid colors/titles/black frames)
-  const isFlat1 = f1.stdDevY < 2.5;
-  const isFlat2 = f2.stdDevY < 2.5;
-  if (isFlat1 || isFlat2) {
-    if (isFlat1 && isFlat2) {
-      const lumDiff = Math.abs(f1.meanY - f2.meanY) / 255;
-      const isMatch = colorSim >= 0.95 && lumDiff <= 0.05;
-      return { isMatch, similarity: isMatch ? parseFloat((colorSim * 0.95).toFixed(3)) : parseFloat((colorSim * 0.5).toFixed(3)) };
-    }
-    return { isMatch: false, similarity: Math.min(colorSim, 0.60) };
-  }
-
-  // Gradient comparison (dHash)
-  const h1 = hexToBits(f1.hGrad);
-  const h2 = hexToBits(f2.hGrad);
-  const v1 = hexToBits(f1.vGrad);
-  const v2 = hexToBits(f2.vGrad);
-
-  let gradMatches = 0;
-  const bitCount = Math.min(56, h1.length, h2.length);
-  for (let i = 0; i < bitCount; i++) {
-    if (h1[i] === h2[i]) gradMatches++;
-    if (v1[i] === v2[i]) gradMatches++;
-  }
-  const gradSim = gradMatches / 112;
-
-  // Luminance correlation
-  const lumDiff = Math.abs(f1.meanY - f2.meanY) / 255;
-  const lumSim = Math.max(0, 1 - lumDiff);
-
-  const similarity = parseFloat((0.60 * gradSim + 0.25 * colorSim + 0.15 * lumSim).toFixed(3));
-  const isMatch = gradSim >= 0.88 && colorSim >= 0.80 && similarity >= 0.86;
-
-  return { isMatch, similarity };
-}
-
-export function compareAudioChunkSignatures(
-  c1: StoredAudioSignature, 
-  c2: StoredAudioSignature
-): { isMatch: boolean; similarity: number; isSilentOrTone: boolean } {
-  // Reject silence / near-silence (< 50 rms)
-  if (c1.rms < 50 || c2.rms < 50) {
-    return { isMatch: false, similarity: 0, isSilentOrTone: true };
-  }
-
-  const p1 = c1.spectralProfile;
-  const p2 = c2.spectralProfile;
-  if (!p1 || !p2 || p1.length < 16 || p2.length < 16) {
-    return { isMatch: false, similarity: 0, isSilentOrTone: false };
-  }
-
-  const mean1 = p1.reduce((a, b) => a + b, 0) / p1.length;
-  const mean2 = p2.reduce((a, b) => a + b, 0) / p2.length;
-  const var1 = p1.reduce((a, b) => a + (b - mean1) ** 2, 0) / p1.length;
-  const var2 = p2.reduce((a, b) => a + (b - mean2) ** 2, 0) / p2.length;
-
-  // Flat tone rejection (almost zero frequency variance across subbands)
-  if (var1 < 0.0001 || var2 < 0.0001) {
-    return { isMatch: false, similarity: 0, isSilentOrTone: true };
-  }
-
-  // Cosine similarity across 16 subbands
-  let dot = 0;
-  let norm1 = 0;
-  let norm2 = 0;
-  for (let i = 0; i < 16; i++) {
-    dot += p1[i] * p2[i];
-    norm1 += p1[i] * p1[i];
-    norm2 += p2[i] * p2[i];
-  }
-
-  const cosine = (norm1 > 0 && norm2 > 0) ? dot / (Math.sqrt(norm1) * Math.sqrt(norm2)) : 0;
-  const similarity = parseFloat(Math.max(0, Math.min(1, cosine)).toFixed(3));
-  const isMatch = similarity >= 0.92;
-
-  return { isMatch, similarity, isSilentOrTone: false };
 }
 
 export class ChannelIntelligenceEngine {

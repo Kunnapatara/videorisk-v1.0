@@ -3,6 +3,7 @@ import {
   DetectionHistoryInput,
   DetectionHistoryStatus,
   DetectorReport,
+  EvidenceIntegrityStatus,
   EvidenceItem,
   FingerprintInput,
   FingerprintRecord,
@@ -19,6 +20,7 @@ import { VideoAnalysisResult } from '../pipeline/videoProcessor';
 import { policyIntelligenceEngine } from '../intelligence/policyIntelligence';
 
 export const PIPELINE_DETECTION_PROCESSING_VERSION = '2a.1.0';
+export const EVIDENCE_INTEGRITY_HASH_VERSION = 1;
 
 function stableSerialize(value: unknown): string {
   if (value === null || value === undefined) {
@@ -65,9 +67,129 @@ export function computeEvidenceIntegritySha256(item: EvidenceItem): string {
   return computeSha256Hex(canonicalPayload);
 }
 
+export interface EvidenceIntegrityEvaluation {
+  integrityVerified: boolean;
+  integrityStatus: EvidenceIntegrityStatus;
+  integrityHashVersion: number | null;
+  integrityReason?: string;
+}
+
+export function evaluateEvidenceIntegrity(
+  record: Partial<PersistedEvidenceRecord> & EvidenceItem,
+  options?: { expectedScanId?: string | null }
+): EvidenceIntegrityEvaluation {
+  const rawMetaVer =
+    record?.metadataJson && typeof record.metadataJson.integrityHashVersion === 'number'
+      ? Number(record.metadataJson.integrityHashVersion)
+      : record?.integrityHashVersion !== undefined
+        ? record.integrityHashVersion
+        : null;
+
+  if (options?.expectedScanId && record.scanId && options.expectedScanId !== record.scanId) {
+    return {
+      integrityVerified: false,
+      integrityStatus: 'TAMPERED_OR_HASH_MISMATCH',
+      integrityHashVersion: rawMetaVer,
+      integrityReason: 'Evidence scanId metadata mismatch detected.',
+    };
+  }
+
+  const storedHash =
+    typeof record?.integritySha256 === 'string' ? record.integritySha256.trim().toLowerCase() : '';
+  if (!storedHash) {
+    return {
+      integrityVerified: false,
+      integrityStatus: 'UNVERIFIED_MISSING_HASH',
+      integrityHashVersion: rawMetaVer,
+      integrityReason: 'Stored evidence integrity SHA-256 checksum is missing.',
+    };
+  }
+
+  if (rawMetaVer !== null && rawMetaVer !== EVIDENCE_INTEGRITY_HASH_VERSION) {
+    return {
+      integrityVerified: false,
+      integrityStatus: 'TAMPERED_OR_HASH_MISMATCH',
+      integrityHashVersion: rawMetaVer,
+      integrityReason: `Unsupported evidence integrity hash version (${rawMetaVer}).`,
+    };
+  }
+
+  if (!/^[a-f0-9]{64}$/.test(storedHash)) {
+    return {
+      integrityVerified: false,
+      integrityStatus: 'TAMPERED_OR_HASH_MISMATCH',
+      integrityHashVersion: rawMetaVer ?? EVIDENCE_INTEGRITY_HASH_VERSION,
+      integrityReason: 'Stored evidence integrity checksum format is invalid.',
+    };
+  }
+
+  const computedHash = computeEvidenceIntegritySha256(record);
+  if (computedHash !== storedHash) {
+    return {
+      integrityVerified: false,
+      integrityStatus: 'TAMPERED_OR_HASH_MISMATCH',
+      integrityHashVersion: rawMetaVer ?? EVIDENCE_INTEGRITY_HASH_VERSION,
+      integrityReason: 'Evidence payload checksum mismatch against stored SHA-256 hash.',
+    };
+  }
+
+  return {
+    integrityVerified: true,
+    integrityStatus: 'VERIFIED',
+    integrityHashVersion: rawMetaVer ?? EVIDENCE_INTEGRITY_HASH_VERSION,
+  };
+}
+
 export function verifyEvidenceIntegrity(record: PersistedEvidenceRecord): boolean {
-  if (!record || !record.integritySha256) return false;
-  return computeEvidenceIntegritySha256(record) === record.integritySha256;
+  if (!record) return false;
+  return evaluateEvidenceIntegrity(record).integrityVerified;
+}
+
+function redactHostFilesystemPaths(value?: string): string | undefined {
+  if (typeof value !== 'string') return value;
+  // Preserve safe web/API paths like /uploads/<fileId> or /api/... while redacting OS directories
+  return value
+    .replace(
+      /(?:\/app\/applet\/[^\s"'()]+|\/var\/[^\s"'()]+|\/tmp\/[^\s"'()]+|\/home\/[^\s"'()]+|\/Users\/[^\s"'()]+|[A-Za-z]:\\[^\s"'()]+)/g,
+      '[REDACTED_PATH]'
+    )
+    .replace(/(?:^|\s)(\/(?:app|root|etc|usr|opt|srv|private)\/[^\s"'()]+)/g, (m) =>
+      m.startsWith(' ') ? ' [REDACTED_PATH]' : '[REDACTED_PATH]'
+    );
+}
+
+export function sanitizeEvidenceRecordForApi(record: PersistedEvidenceRecord): PersistedEvidenceRecord {
+  const integrity = evaluateEvidenceIntegrity(record);
+  const sanitizedAssetLocation =
+    record.assetLocation &&
+    (/^(?:\/(?!uploads\/|api\/)|[A-Za-z]:\\)/.test(record.assetLocation.trim()) ||
+      record.assetLocation.includes('/tmp/') ||
+      record.assetLocation.includes('/app/'))
+      ? redactHostFilesystemPaths(record.assetLocation)
+      : record.assetLocation;
+
+  const sanitizedThumbUrl =
+    record.frameThumbnailUrl &&
+    (/^\/(?:uploads|api)\//.test(record.frameThumbnailUrl) || /^https?:\/\//i.test(record.frameThumbnailUrl))
+      ? record.frameThumbnailUrl
+      : record.frameThumbnailUrl
+        ? redactHostFilesystemPaths(record.frameThumbnailUrl)
+        : undefined;
+
+  return {
+    ...record,
+    assetLocation: sanitizedAssetLocation,
+    frameThumbnailUrl: sanitizedThumbUrl,
+    label: redactHostFilesystemPaths(record.label) || record.label,
+    details: redactHostFilesystemPaths(record.details) || record.details,
+    provenance: redactHostFilesystemPaths(record.provenance) || record.provenance,
+    limitations: record.limitations ? redactHostFilesystemPaths(record.limitations) : undefined,
+    integritySha256: record.integritySha256 || null,
+    integrityHashVersion: integrity.integrityHashVersion,
+    integrityVerified: integrity.integrityVerified,
+    integrityStatus: integrity.integrityStatus,
+    ...(integrity.integrityReason ? { integrityReason: redactHostFilesystemPaths(integrity.integrityReason) } : {}),
+  };
 }
 
 export function deriveEvidenceStage(item: EvidenceItem): string {
@@ -262,13 +384,43 @@ function pickFingerprintForDomain(
 function pickEvidenceIdsForIssue(
   domain: string,
   category: string,
-  evidence: EvidenceItem[]
+  evidence: EvidenceItem[],
+  options?: { type?: string; timestampSeconds?: number }
 ): string[] {
-  const matched = evidence
-    .filter((ev) => ev.domain === domain && (!category || ev.category === category))
-    .map((ev) => ev.id);
-  if (matched.length > 0) return matched;
-  return evidence.filter((ev) => ev.domain === domain).map((ev) => ev.id);
+  const isFailureQuery = options?.type === 'core_analyzer_unavailable';
+  const domainFiltered = evidence.filter((ev) => {
+    if (ev.domain !== domain) return false;
+    if (!isFailureQuery && ev.type === 'core_analyzer_unavailable') return false;
+    return true;
+  });
+
+  if (!category) {
+    return domainFiltered.map((ev) => ev.id);
+  }
+
+  let matched = domainFiltered.filter((ev) => ev.category === category);
+  if (matched.length === 0) {
+    return [];
+  }
+
+  if (options?.type) {
+    const typeMatched = matched.filter((ev) => ev.type === options.type);
+    if (typeMatched.length > 0) {
+      matched = typeMatched;
+    }
+  }
+
+  if (typeof options?.timestampSeconds === 'number' && Number.isFinite(options.timestampSeconds) && matched.length > 1) {
+    const ts = options.timestampSeconds;
+    const overlapping = matched.filter(
+      (ev) => ts >= (ev.timestampStart ?? 0) - 2 && ts <= (ev.timestampEnd ?? 0) + 2
+    );
+    if (overlapping.length > 0) {
+      matched = overlapping;
+    }
+  }
+
+  return matched.map((ev) => ev.id);
 }
 
 export function buildDetectionHistoryEventsForScan(params: {
@@ -279,8 +431,9 @@ export function buildDetectionHistoryEventsForScan(params: {
   comparison?: ReScanComparison | null;
   parentReport?: RiskReport | null;
   parentScan?: ScanJob | null;
+  parentFingerprints?: FingerprintRecord[];
 }): DetectionHistoryInput[] {
-  const { scan, report, evidence, fingerprints, comparison, parentReport, parentScan } = params;
+  const { scan, report, evidence, fingerprints, comparison, parentReport, parentScan, parentFingerprints } = params;
   const detectedAt = scan.completedAt || new Date().toISOString();
   const events: DetectionHistoryInput[] = [];
   const defaultFingerprintId = pickFingerprintForDomain('video_audio', fingerprints);
@@ -380,6 +533,8 @@ export function buildDetectionHistoryEventsForScan(params: {
         {
           originalScanRecord: parentScan || undefined,
           revisedScanRecord: scan,
+          originalFingerprints: parentFingerprints,
+          revisedFingerprints: parentFingerprints !== undefined ? fingerprints : undefined,
         },
         matchedOrig
       );
@@ -392,6 +547,10 @@ export function buildDetectionHistoryEventsForScan(params: {
       const domain = matchedOrig?.domain || 'video_audio';
       const category = matchedOrig?.category || 'resolved_finding';
       const detectionKey = normalizeDetectionKey(`${domain}_${category}_${resolvedWhat}`);
+      const evIds = pickEvidenceIdsForIssue(domain, category, evidence, {
+        type: matchedOrig?.type,
+        timestampSeconds: matchedOrig?.timestampSeconds,
+      });
 
       events.push({
         scanId: scan.id,
@@ -399,8 +558,8 @@ export function buildDetectionHistoryEventsForScan(params: {
         parentScanId: comparison.originalScanId,
         comparisonScanId: comparison.originalScanId,
         fingerprintId: pickFingerprintForDomain(domain, fingerprints),
-        evidenceId: pickEvidenceIdsForIssue(domain, category, evidence)[0] || null,
-        evidenceIds: pickEvidenceIdsForIssue(domain, category, evidence),
+        evidenceId: evIds[0] || null,
+        evidenceIds: evIds,
         detectionType: category,
         detectionKey,
         detectorName: matchedOrig?.type || domain,
@@ -426,7 +585,10 @@ export function buildDetectionHistoryEventsForScan(params: {
         revIssues.find((r) => `${r.where}: ${r.what}` === remainingLabel);
       const domain = matchedIssue?.domain || 'video_audio';
       const category = matchedIssue?.category || 'persisting_finding';
-      const evIds = pickEvidenceIdsForIssue(domain, category, evidence);
+      const evIds = pickEvidenceIdsForIssue(domain, category, evidence, {
+        type: matchedIssue?.type,
+        timestampSeconds: matchedIssue?.timestampSeconds,
+      });
       const detectionKey = normalizeDetectionKey(`${domain}_${category}_${matchedIssue?.what || remainingLabel}`);
 
       events.push({
@@ -458,7 +620,10 @@ export function buildDetectionHistoryEventsForScan(params: {
       const matchedIssue = revIssues.find((r) => `${r.where}: ${r.what}` === newLabel);
       const domain = matchedIssue?.domain || 'video_audio';
       const category = matchedIssue?.category || 'new_finding';
-      const evIds = pickEvidenceIdsForIssue(domain, category, evidence);
+      const evIds = pickEvidenceIdsForIssue(domain, category, evidence, {
+        type: matchedIssue?.type,
+        timestampSeconds: matchedIssue?.timestampSeconds,
+      });
       const detectionKey = normalizeDetectionKey(`${domain}_${category}_${matchedIssue?.what || newLabel}`);
 
       events.push({
@@ -517,7 +682,10 @@ export function buildDetectionHistoryEventsForScan(params: {
 
   // Baseline scan (or re-scan whose parent report is unavailable)
   for (const issue of report.topIssues || []) {
-    const evIds = pickEvidenceIdsForIssue(issue.domain, issue.category, evidence);
+    const evIds = pickEvidenceIdsForIssue(issue.domain, issue.category, evidence, {
+      type: issue.type,
+      timestampSeconds: issue.timestampSeconds,
+    });
     const detectionKey = normalizeDetectionKey(`${issue.domain}_${issue.category}_${issue.what}`);
     events.push({
       scanId: scan.id,

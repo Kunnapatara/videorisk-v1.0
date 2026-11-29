@@ -617,6 +617,21 @@ export interface ReScanComparison {
     revisedSha256?: string;
     isIdenticalMedia: boolean;
     comparisonStatus?: 'IDENTICAL' | 'DIFFERENT' | 'UNVERIFIED';
+    fingerprintVerificationStatus?:
+      | 'BYTE_IDENTICAL'
+      | 'REENCODED_IDENTICAL'
+      | 'VERIFIED_EDIT_ALIGNED'
+      | 'SHIFTED_ALIGNED'
+      | 'CROSS_MODAL_DIVERGENCE'
+      | 'UNRELATED_MEDIA'
+      | 'INCOMPATIBLE_VERSION'
+      | 'MISSING_OR_CORRUPTED'
+      | 'NOT_AVAILABLE';
+    detectedOffsetSeconds?: number;
+    visualMatchedRatio?: number | null;
+    audioMatchedRatio?: number | null;
+    crossModalDisagreement?: boolean;
+    fingerprintSummary?: string;
   };
 }
 
@@ -624,6 +639,8 @@ export interface ComparisonOptions {
   isRevisedFailed?: boolean;
   revisedScanRecord?: { status?: string; error?: string; metadata?: MediaMetadata };
   originalScanRecord?: { status?: string; error?: string; metadata?: MediaMetadata };
+  originalFingerprints?: FingerprintRecord[];
+  revisedFingerprints?: FingerprintRecord[];
   skippedDomains?: EvidenceDomain[];
   /**
    * Explicit test-only injection for legacy test suites that do not instrument real detector pipelines.
@@ -974,10 +991,19 @@ export interface FingerprintQueryOptions {
   offset?: number;
 }
 
+export type EvidenceIntegrityStatus =
+  | 'VERIFIED'
+  | 'UNVERIFIED_MISSING_HASH'
+  | 'TAMPERED_OR_HASH_MISMATCH';
+
 export interface PersistedEvidenceRecord extends EvidenceItem {
   userId: string;
   stage: string;
-  integritySha256: string;
+  integritySha256: string | null;
+  integrityHashVersion?: number | null;
+  integrityVerified?: boolean;
+  integrityStatus?: EvidenceIntegrityStatus;
+  integrityReason?: string;
   metadataJson?: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;

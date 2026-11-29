@@ -54,7 +54,7 @@ export function validateSafeStoragePath(
       return { isSafe: false, resolvedPath: resolved, error: 'Path escapes allowed storage directories.' };
     }
 
-    if (!relToRoot || relToRoot === '.' || relToRoot === 'proxies' || relToRoot === 'frames') {
+    if (!relToRoot || relToRoot === '.' || relToRoot === 'proxies' || relToRoot === 'frames' || relToRoot === 'ocr_frames') {
       return { isSafe: false, resolvedPath: resolved, error: 'Target path cannot be the root storage directory.' };
     }
 

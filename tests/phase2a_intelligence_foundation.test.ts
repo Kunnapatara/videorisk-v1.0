@@ -1236,7 +1236,40 @@ export async function runPhase2AIntelligenceFoundationTests() {
       });
       assert(evHttp.status === 200, 'Owner GET /api/evidence returns 200');
       const evJson = await evHttp.json();
-      assert(evJson.count === 1 && Boolean(evJson.evidence[0].integritySha256), 'Owner GET /api/evidence returns integrity-verified record');
+      assert(
+        evJson.count === 1 &&
+          Boolean(evJson.evidence[0].integritySha256) &&
+          evJson.evidence[0].integrityVerified === true &&
+          evJson.evidence[0].integrityStatus === 'VERIFIED',
+        'Owner GET /api/evidence returns integrity-verified record with verification metadata'
+      );
+
+      // Phase 2B Section 8A: API path sanitization + tampering & missing hash detection
+      const sensitivePathEvidence: EvidenceItem = {
+        ...evItemsA[0],
+        id: `ev_api_path_${Date.now()}`,
+        scanId: apiScan.id,
+        details: 'Detected issue reading /app/applet/uploads/private_user_clip.mp4 and /tmp/ocr_frames/frame_01.png (keep /uploads/proxy_ok.mp4).',
+        limitations: 'Processed under /Users/developer/workspace/secret_project/temp',
+      };
+      await activeStorage.evidence.saveEvidence(apiScan.id, [sensitivePathEvidence], { systemBypass: true });
+
+      const scanEvResp = await fetch(`${baseUrl}/api/scans/${apiScan.id}/evidence`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      assert(scanEvResp.status === 200, 'Owner GET /api/scans/:id/evidence returns 200');
+      const scanEvJson: any[] = await scanEvResp.json();
+      assert(scanEvJson.length === 1 && scanEvJson[0].integrityVerified === true, 'Scan evidence endpoint returns verified status');
+      assert(
+        !String(scanEvJson[0].details).includes('/app/applet/uploads') &&
+          !String(scanEvJson[0].details).includes('/tmp/ocr_frames') &&
+          !String(scanEvJson[0].limitations).includes('/Users/developer'),
+        'API /scans/:id/evidence redacts internal filesystem paths'
+      );
+      assert(
+        String(scanEvJson[0].details).includes('/uploads/proxy_ok.mp4'),
+        'API sanitization preserves safe relative /uploads URLs'
+      );
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await activeStorage.scans.deleteScan(apiScan.id);
@@ -1244,8 +1277,351 @@ export async function runPhase2AIntelligenceFoundationTests() {
       await activeStorage.users.deleteAccount(attackerUser.id);
     }
 
+    // -------------------------------------------------------------------------
+    // 8. Phase 2B — Evidence Integrity Tamper/Missing Detection & OCR Honesty
+    // -------------------------------------------------------------------------
+    console.log('\n[8. Phase 2B Evidence Integrity Verification & OCR Failure Honesty]');
+    const p2bDbPath = path.join(tempDir, 'phase2b_integrity.db');
+    const { SqliteStorageRepository: P2bSqliteRepo } = await import('../src/server/storage/sqliteStorage');
+    const { InMemoryStorageRepository: P2bMemRepo } = await import('../src/server/storage');
+    const { PolicyIntelligenceEngine: P2bEngine } = await import('../src/server/intelligence/policyIntelligence');
+    const { JobOrchestrator: P2bJobOrchestrator } = await import('../src/server/pipeline/jobOrchestrator');
+    const { buildDetectionHistoryEventsForScan: p2bBuildHistory } = await import('../src/server/services/intelligenceRepositoryService');
+
+    const p2bRepo = new P2bSqliteRepo(p2bDbPath);
+    const p2bUser = await p2bRepo.users.createUser('p2b_owner@videorisk.com', 'h', 's', 20, 'creator');
+    const p2bOther = await p2bRepo.users.createUser('p2b_other@videorisk.com', 'h', 's', 20, 'creator');
+    const p2bScan: ScanJob = {
+      id: 'scan_p2b_ev_1',
+      userId: p2bUser.id,
+      videoTitle: 'Phase 2B Integrity Scan',
+      videoFilename: 'p2b.mp4',
+      videoPath: '/tmp/p2b.mp4',
+      scanMode: 'standard',
+      status: 'COMPLETED',
+      currentStage: 'Risk report',
+      completedStages: ['Upload', 'Risk report'],
+      creditsUsed: 1,
+      createdAt: '2026-06-05T10:00:00.000Z',
+    };
+    await p2bRepo.scans.createScan(p2bScan);
+
+    const p2bEvidenceA: EvidenceItem = {
+      ...evItemsA[0],
+      id: 'ev_p2b_1',
+      scanId: p2bScan.id,
+      domain: 'video_audio',
+      category: 'reused_content',
+      type: 'repeated_visual_footage',
+      timestampStart: 10,
+      timestampEnd: 18,
+      timestampLabel: '00:10–00:18',
+      details: 'Repeated segment at 00:10–00:18.',
+    };
+    const p2bEvidenceB: EvidenceItem = {
+      ...evItemsA[0],
+      id: 'ev_p2b_2',
+      scanId: p2bScan.id,
+      domain: 'video_audio',
+      category: 'original_contribution',
+      type: 'extended_silence',
+      timestampStart: 25,
+      timestampEnd: 32,
+      timestampLabel: '00:25–00:32',
+      details: 'Silence gap at 00:25–00:32.',
+    };
+    await p2bRepo.evidence.saveEvidence(p2bScan.id, [p2bEvidenceA, p2bEvidenceB], { systemBypass: true });
+
+    // Clean verification across SQLite read paths
+    const cleanGet = await p2bRepo.evidence.getEvidence(p2bScan.id);
+    const cleanUserGet = await p2bRepo.evidence.getEvidenceForUser(p2bScan.id, p2bUser.id);
+    const cleanQuery = await p2bRepo.evidence.queryEvidence(p2bUser.id, { scanId: p2bScan.id });
+    assert(
+      cleanGet.length === 2 &&
+        cleanGet.every((r: any) => r.integrityVerified === true && r.integrityStatus === 'VERIFIED' && r.integrityHashVersion === 1),
+      'SQLite getEvidence returns integrityVerified=true for untampered records'
+    );
+    assert(
+      cleanUserGet.every((r: any) => r.integrityVerified === true && r.integrityStatus === 'VERIFIED'),
+      'SQLite getEvidenceForUser returns integrityVerified=true'
+    );
+    assert(
+      cleanQuery.every((r: any) => r.integrityVerified === true && r.integrityStatus === 'VERIFIED'),
+      'SQLite queryEvidence returns integrityVerified=true'
+    );
+    assert((await p2bRepo.evidence.getEvidenceForUser(p2bScan.id, p2bOther.id)).length === 0, 'SQLite enforces tenant isolation on getEvidenceForUser');
+
+    // Tamper details of ev_p2b_1 directly in SQLite data_json and clear hash on ev_p2b_2
+    const ev1Row = p2bRepo.db.prepare('SELECT data_json FROM evidence WHERE id = ?').get('ev_p2b_1') as { data_json: string };
+    const tamperedData = { ...JSON.parse(ev1Row.data_json), details: 'TAMPERED PAYLOAD BYPASS ATTEMPT' };
+    p2bRepo.db.prepare('UPDATE evidence SET data_json = ? WHERE id = ?').run(JSON.stringify(tamperedData), 'ev_p2b_1');
+    p2bRepo.db.prepare('UPDATE evidence SET integrity_sha256 = NULL WHERE id = ?').run('ev_p2b_2');
+
+    const postTamperGet = await p2bRepo.evidence.getEvidence(p2bScan.id);
+    const tamperedRec = postTamperGet.find((r: any) => r.id === 'ev_p2b_1');
+    const missingHashRec = postTamperGet.find((r: any) => r.id === 'ev_p2b_2');
+    assert(
+      tamperedRec?.integrityVerified === false && tamperedRec?.integrityStatus === 'TAMPERED_OR_HASH_MISMATCH',
+      'SQLite getEvidence detects modified evidence payload'
+    );
+    assert(
+      missingHashRec?.integrityVerified === false &&
+        missingHashRec?.integrityStatus === 'UNVERIFIED_MISSING_HASH' &&
+        missingHashRec?.integritySha256 === null,
+      'SQLite getEvidence detects missing hash without fabricating replacement hash'
+    );
+    const postTamperQuery = await p2bRepo.evidence.queryEvidence(p2bUser.id, { scanId: p2bScan.id });
+    assert(
+      postTamperQuery.find((r: any) => r.id === 'ev_p2b_1')?.integrityVerified === false &&
+        postTamperQuery.find((r: any) => r.id === 'ev_p2b_2')?.integrityStatus === 'UNVERIFIED_MISSING_HASH',
+      'SQLite queryEvidence surfaces tamper and missing hash states honestly'
+    );
+
+    // Precise issue-to-evidence linking check
+    const preciseReport: RiskReport = makeRichTestReport({
+      scanId: p2bScan.id,
+      includeIssue: true,
+    });
+    preciseReport.topIssues = [
+      {
+        ...preciseReport.topIssues[0],
+        id: 'issue_precise_1',
+        domain: 'video_audio',
+        category: 'reused_content',
+        type: 'repeated_visual_footage',
+        timestampSeconds: 10,
+      },
+      {
+        ...preciseReport.topIssues[0],
+        id: 'issue_precise_unmatched_cat',
+        domain: 'video_audio',
+        category: 'ai_disclosure',
+        type: 'synthetic_voice_flag',
+        timestampSeconds: 10,
+      },
+    ];
+    const preciseHistory = p2bBuildHistory({
+      scan: p2bScan,
+      report: preciseReport,
+      evidence: [p2bEvidenceA, p2bEvidenceB],
+      fingerprints: [],
+    });
+    const evReusedEvent = preciseHistory.find((h) => h.detectionType === 'reused_content');
+    const evUnmatchedCatEvent = preciseHistory.find((h) => h.detectionType === 'ai_disclosure');
+    assert(evReusedEvent?.evidenceId === 'ev_p2b_1', 'Detection history links reused_content issue strictly to matching category/timestamp evidence');
+    assert(
+      evUnmatchedCatEvent?.evidenceId == null && (evUnmatchedCatEvent?.evidenceIds?.length ?? 0) === 0,
+      'Detection history leaves evidenceId null/empty instead of linking unrelated category evidence'
+    );
+
+    // C3 & C4: OCR exception in JobOrchestrator must record failure, block LOW_RISK, persist fallback evidence, and log NOT VERIFIED history
+    const p2bEngine = new P2bEngine();
+    const p2bOcrFailOrch = new P2bJobOrchestrator(
+      p2bRepo,
+      false,
+      {
+        mediaInspector: {
+          inspect: async () => ({
+            filename: 'ocr_fail.mp4',
+            originalSize: 2048,
+            durationSeconds: 15,
+            width: 1280,
+            height: 720,
+            resolutionLabel: '720p',
+            fps: 30,
+            hasAudio: true,
+            audioCodec: 'aac',
+            videoCodec: 'h264',
+            isProxyUsed: false,
+            sha256: crypto.createHash('sha256').update('ocr-fail-media').digest('hex'),
+          }),
+        },
+        proxyGenerator: { generateProxyIfNeeded: async (v) => v },
+        audioProcessor: {
+          analyzeAudio: async () => ({
+            hasVoiceover: false,
+            voiceoverRatio: 0,
+            silenceRatio: 0.1,
+            isAudible: true,
+            meanVolumeDb: -16,
+            hasMusicDetected: false,
+            advertiserSpeechFlags: [],
+            transcriptSummary: '',
+            repeatedAudioSegments: [],
+            segments: [],
+            speechAnalysisStatus: 'NOT_ASSESSED',
+            musicAnalysisStatus: 'NOT_ASSESSED',
+            repeatedAudioStatus: 'NO_SIGNAL_DETECTED',
+            audioSignatures: createMockAudioSignatures(1),
+            detectors: {
+              audio_silence_volume: { detectorName: 'ffmpeg_silence_and_volume', version: '1.0.0', status: 'NO_SIGNAL_DETECTED', executionDurationMs: 10 },
+              audio_repeated_segments: { detectorName: 'subband_spectral_audio_fingerprint', version: '1.0.0', status: 'NO_SIGNAL_DETECTED', executionDurationMs: 12 },
+            },
+          }),
+        },
+        videoProcessor: {
+          analyzeVideo: async () => ({
+            scenesCount: 2,
+            framesSampled: 4,
+            hasSlideshowPattern: false,
+            repeatedFootageSegments: [],
+            templateRepetitions: [],
+            averagePacingSeconds: 7.5,
+            tempFramesDir: '',
+            slideshowAnalysisStatus: 'NO_SIGNAL_DETECTED',
+            repeatedFootageStatus: 'NO_SIGNAL_DETECTED',
+            templateAnalysisStatus: 'NO_SIGNAL_DETECTED',
+            detectors: {
+              video_scene_cut: { detectorName: 'ffmpeg_scene_select', version: '1.0.0', status: 'DETECTED', executionDurationMs: 15 },
+              video_repeated_footage: { detectorName: 'perceptual_hash_comparator', version: '1.0.0', status: 'NO_SIGNAL_DETECTED', executionDurationMs: 20 },
+            },
+          }) as any,
+          performVideoOcr: async () => {
+            throw new Error('Tesseract process crashed reading /Users/internal_admin/uploads/secret_frame.png');
+          },
+          cleanupFrames: async () => {},
+        },
+        thumbnailInspector: { inspect: async () => null as any },
+        policyIntelligenceEngine: p2bEngine,
+      },
+      process.env
+    );
+
+    const ocrFailScan: ScanJob = {
+      id: 'scan_p2b_ocr_fail',
+      userId: p2bUser.id,
+      videoTitle: 'OCR Failure Honesty Test',
+      videoFilename: 'ocr_fail.mp4',
+      videoPath: '/tmp/ocr_fail.mp4',
+      scanMode: 'standard',
+      status: 'QUEUED',
+      currentStage: 'Upload',
+      completedStages: ['Upload'],
+      creditsUsed: 0,
+      createdAt: '2026-06-05T10:10:00.000Z',
+    };
+    await p2bRepo.scans.createScan(ocrFailScan);
+    const ocrFailClaim = await p2bRepo.queue.claimNextJob('p2b_worker', 60000);
+    assert(ocrFailClaim && ocrFailClaim.scanId === ocrFailScan.id, 'Claimed OCR failure scan job');
+    await p2bOcrFailOrch.executeJob(ocrFailClaim!);
+
+    const ocrFailReport = await p2bRepo.scans.getReport(ocrFailScan.id);
+    assert(ocrFailReport !== null, 'Report saved for OCR failure scan');
+    assert(ocrFailReport!.overallRisk !== 'LOW_RISK', 'Incomplete video_ocr cannot silently result in LOW_RISK');
+    assert(ocrFailReport!.detectors?.video_ocr?.status === 'ANALYSIS_UNAVAILABLE', 'video_ocr detector records ANALYSIS_UNAVAILABLE on runtime error');
+    assert(
+      Boolean(ocrFailReport!.detectors?.video_ocr?.failureReason) &&
+        !String(ocrFailReport!.detectors?.video_ocr?.failureReason).includes('/Users/internal_admin'),
+      'video_ocr failureReason is preserved safely with host paths sanitized'
+    );
+    assert(
+      ocrFailReport!.domainReports.video_audio.details?.incompleteCoreAnalyzers?.includes('video_ocr'),
+      'video_audio domain report lists video_ocr in incompleteCoreAnalyzers'
+    );
+    const ocrFailPersistedEvidence = await p2bRepo.evidence.getEvidenceForUser(ocrFailScan.id, p2bUser.id);
+    assert(
+      ocrFailPersistedEvidence.some((e: any) => e.type === 'core_analyzer_unavailable' && e.provenance === 'analyzer:video_ocr' && e.integrityVerified === true),
+      'Persisted evidence includes core_analyzer_unavailable for analyzer:video_ocr with valid integrity hash'
+    );
+    const ocrFailHistory = await p2bRepo.detectionHistory.getHistoryByScan(ocrFailScan.id, p2bUser.id);
+    assert(
+      ocrFailHistory.some((h: any) => h.detectorName === 'full_video_ocr_adapter' && h.resultStatus === 'NOT VERIFIED'),
+      'Detection history records NOT VERIFIED for failed video_ocr analyzer'
+    );
+
+    // Check getIncompleteCoreAnalyzers distinguishes NOT_ASSESSED vs ANALYSIS_UNAVAILABLE
+    const notAssessedOcrIncomplete = p2bEngine.getIncompleteCoreAnalyzers({
+      scanId: 'na_ocr',
+      metadata: {
+        filename: 'a.mp4',
+        originalSize: 1000,
+        durationSeconds: 10,
+        width: 1280,
+        height: 720,
+        resolutionLabel: '720p',
+        fps: 30,
+        hasAudio: false,
+        videoCodec: 'h264',
+        isProxyUsed: false,
+      },
+      scanMode: 'standard',
+      audioResult: {
+        hasVoiceover: false,
+        voiceoverRatio: 0,
+        silenceRatio: 1,
+        isAudible: false,
+        meanVolumeDb: -60,
+        hasMusicDetected: false,
+        advertiserSpeechFlags: [],
+        transcriptSummary: '',
+        repeatedAudioSegments: [],
+        segments: [],
+        detectors: {},
+      },
+      videoResult: {
+        scenesCount: 1,
+        framesSampled: 2,
+        hasSlideshowPattern: false,
+        repeatedFootageSegments: [],
+        templateRepetitions: [],
+        averagePacingSeconds: 10,
+        tempFramesDir: '',
+        detectors: {
+          video_scene_cut: { detectorName: 'ffmpeg_scene_select', version: '1.0.0', status: 'DETECTED', executionDurationMs: 5 },
+          video_repeated_footage: { detectorName: 'perceptual_hash_comparator', version: '1.0.0', status: 'NO_SIGNAL_DETECTED', executionDurationMs: 5 },
+          video_ocr: { detectorName: 'full_video_ocr_adapter', version: '1.0.0', status: 'NOT_ASSESSED', executionDurationMs: 0 },
+        },
+      },
+    });
+    assert(!notAssessedOcrIncomplete.includes('video_ocr'), 'getIncompleteCoreAnalyzers treats optional NOT_ASSESSED video_ocr cleanly without false failure');
+
+    // InMemoryStorageRepository tamper & missing hash verification
+    const memStoreFile = path.join(tempDir, 'mem_p2b_tamper.json');
+    const memP2b = new P2bMemRepo(memStoreFile);
+    const memP2bUser = await memP2b.users.createUser('mem_p2b@videorisk.com', 'h', 's', 10, 'creator');
+    const memP2bScan: ScanJob = {
+      id: 'scan_mem_p2b',
+      userId: memP2bUser.id,
+      videoTitle: 'Mem P2B',
+      videoFilename: 'mem_p2b.mp4',
+      videoPath: '/tmp/mem_p2b.mp4',
+      scanMode: 'standard',
+      status: 'COMPLETED',
+      currentStage: 'Risk report',
+      completedStages: ['Upload'],
+      creditsUsed: 1,
+      createdAt: '2026-06-05T11:00:00.000Z',
+    };
+    await memP2b.scans.createScan(memP2bScan);
+    await memP2b.evidence.saveEvidence(memP2bScan.id, [p2bEvidenceA, p2bEvidenceB].map((e) => ({ ...e, scanId: memP2bScan.id })), { systemBypass: true });
+    // Persist tampering in backing JSON & reload to simulate external storage tampering / missing hash
+    const rawJson = JSON.parse(fs.readFileSync(memStoreFile, 'utf8'));
+    rawJson.evidence[memP2bScan.id][0].details = 'IN_MEMORY_TAMPERED_DETAILS';
+    if (rawJson.evidenceMeta && rawJson.evidenceMeta.ev_p2b_2) {
+      rawJson.evidenceMeta.ev_p2b_2.integritySha256 = null;
+    }
+    fs.writeFileSync(memStoreFile, JSON.stringify(rawJson));
+    const reloadedMemP2b = new InMemoryStorageRepository(memStoreFile);
+    const memUserEv = await reloadedMemP2b.evidence.getEvidenceForUser(memP2bScan.id, memP2bUser.id);
+    const memQueryEv = await reloadedMemP2b.evidence.queryEvidence(memP2bUser.id, { scanId: memP2bScan.id });
+    assert(
+      memUserEv.find((e) => e.id === 'ev_p2b_1')?.integrityStatus === 'TAMPERED_OR_HASH_MISMATCH' &&
+        memUserEv.find((e) => e.id === 'ev_p2b_1')?.integrityVerified === false &&
+        memUserEv.find((e) => e.id === 'ev_p2b_2')?.integrityStatus === 'UNVERIFIED_MISSING_HASH' &&
+        memUserEv.find((e) => e.id === 'ev_p2b_2')?.integritySha256 === null,
+      'InMemory getEvidenceForUser detects tampered payload and missing hash without fabricating replacement hash'
+    );
+    assert(
+      memQueryEv.find((e) => e.id === 'ev_p2b_1')?.integrityVerified === false &&
+        memQueryEv.find((e) => e.id === 'ev_p2b_2')?.integrityVerified === false,
+      'InMemory queryEvidence surfaces tampered and missing hash records accurately'
+    );
+
+    await p2bRepo.close();
+    console.log('  ✅ Phase 2B Evidence Integrity, API Sanitization & OCR Honesty verified.');
+
     console.log('======================================================');
-    console.log(`TEST SUITE 32 COMPLETE: All Phase 2A assertions passed! (DB=${testDbResolution.resolvedPath})`);
+    console.log(`TEST SUITE 32 COMPLETE: All Phase 2A & 2B assertions passed! (DB=${testDbResolution.resolvedPath})`);
     console.log('======================================================');
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });

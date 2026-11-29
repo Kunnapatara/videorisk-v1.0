@@ -6,6 +6,11 @@ import { apiRouter } from '../src/server/routes/api';
 import { storage } from '../src/server/storage';
 import { validateBillingConfiguration, maskSecret, INTENDED_PLANS, runValidatorCli, sanitizeLogOutput } from '../scripts/validate-env';
 import { ScanJob } from '../src/types';
+import { RetentionService } from '../src/server/services/retentionService';
+import { validateSafeStoragePath } from '../src/server/services/mediaCleanupService';
+import { executePermanentAccountDeletion } from '../src/server/services/accountDeletionService';
+import { SqliteStorageRepository } from '../src/server/storage/sqliteStorage';
+import { InMemoryStorageRepository } from '../src/server/storage';
 
 export async function runScanDeletionAndMediaCleanupTests() {
   console.log('\n======================================================');
@@ -1257,6 +1262,246 @@ export async function runScanDeletionAndMediaCleanupTests() {
     assert.strictEqual(exit10g, 0, 'Normal validation without --live-check returns 0 for valid config');
 
     console.log('  ✅ PASS: All Stripe --live-check & MEDIA_TOKEN_SECRET deployment gate and sanitization requirements verified.');
+
+    // ---------------------------------------------------------
+    // Test 11: Phase 2B Retention & Deletion Hardening
+    // ---------------------------------------------------------
+    console.log('\n[Test 11: Phase 2B OCR Frame Retention, Cascade Parity & Upload Deletion]');
+
+    // 11a. uploads/ocr_frames root protection & aged temp artifact sweep
+    const ocrFramesRoot = path.join(tempUploads, 'ocr_frames');
+    fs.mkdirSync(ocrFramesRoot, { recursive: true });
+    assert.strictEqual(
+      validateSafeStoragePath(ocrFramesRoot, { mustExist: false, uploadDir: tempUploads }).isSafe,
+      false,
+      '11a validateSafeStoragePath protects uploads/ocr_frames root directory'
+    );
+    const oldOcrDir = path.join(ocrFramesRoot, `old_scan_${Date.now()}`);
+    const activeOcrDir = path.join(ocrFramesRoot, `active_scan_${Date.now()}_tmp`);
+    fs.mkdirSync(oldOcrDir, { recursive: true });
+    fs.mkdirSync(activeOcrDir, { recursive: true });
+    const oldOcrFile = path.join(oldOcrDir, 'frame_0.png');
+    const activeOcrFile = path.join(activeOcrDir, 'frame_0.png');
+    fs.writeFileSync(oldOcrFile, 'OLD_OCR_PNG');
+    fs.writeFileSync(activeOcrFile, 'ACTIVE_OCR_PNG');
+    const ancientDate = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    fs.utimesSync(oldOcrFile, ancientDate, ancientDate);
+    fs.utimesSync(activeOcrFile, ancientDate, ancientDate);
+
+    // Create active RUNNING scan queue job matching activeOcrDir prefix
+    const activeScanId11 = path.basename(activeOcrDir).replace('_tmp', '');
+    await storage.scans.createScan({
+      id: activeScanId11,
+      userId: userA.id,
+      videoTitle: 'Active OCR Job',
+      videoFilename: 'active_ocr.mp4',
+      videoPath: '',
+      scanMode: 'standard',
+      status: 'PROCESSING_VIDEO',
+      currentStage: 'Scene analysis',
+      completedStages: ['Upload'],
+      creditsUsed: 0,
+      createdAt: new Date().toISOString(),
+    });
+    const activeJobClaim = await storage.queue.claimNextJob('worker_11', 60000);
+    // Ensure queue job stays RUNNING while sweep executes
+    const p2bRet = new RetentionService({
+      storage,
+      uploadDir: tempUploads,
+      env: { ...process.env, RETENTION_CLEANUP_ENABLED: 'true', TEMP_ARTIFACT_RETENTION_HOURS: '6' },
+    });
+    const sweep11 = await p2bRet.runCleanupSweep();
+    assert(sweep11.tempArtifactsRemoved >= 1, '11a Retention sweep removes expired temporary ocr_frames');
+    assert(!fs.existsSync(oldOcrFile), '11a Expired ocr_frames artifact removed from disk');
+    if (activeJobClaim && activeJobClaim.scanId === activeScanId11) {
+      assert(fs.existsSync(activeOcrFile), '11a Active scan ocr_frames artifact preserved during sweep');
+      await storage.queue.completeJob(activeJobClaim.id, 'worker_11', activeJobClaim.leaseToken || undefined);
+    }
+    if (fs.existsSync(activeOcrDir)) fs.rmSync(activeOcrDir, { recursive: true, force: true });
+    await storage.scans.deleteScan(activeScanId11);
+
+    // 11b. DELETE /api/uploads/:fileId active conflict, unlink error recovery & shared media preservation
+    const upActivePath = path.join(tempUploads, `up_active_${Date.now()}.mp4`);
+    fs.writeFileSync(upActivePath, 'ACTIVE_UPLOAD');
+    const upActiveId = `up_act_${Date.now()}`;
+    await storage.uploads.recordUpload({
+      fileId: upActiveId,
+      userId: userA.id,
+      filename: 'up_active.mp4',
+      filePath: upActivePath,
+      fileSize: 13,
+      type: 'video',
+      createdAt: new Date().toISOString(),
+    });
+    const activeScanRefId = `scan_ref_up_${Date.now()}`;
+    await storage.scans.createScan({
+      id: activeScanRefId,
+      userId: userA.id,
+      videoTitle: 'Referencing Active Scan',
+      videoFilename: 'up_active.mp4',
+      videoPath: upActivePath,
+      scanMode: 'standard',
+      status: 'QUEUED',
+      currentStage: 'Upload',
+      completedStages: ['Upload'],
+      creditsUsed: 0,
+      createdAt: new Date().toISOString(),
+    });
+    const delActiveUploadRes = await fetch(`${baseUrl}/uploads/${upActiveId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${sessionTokenA}` },
+    });
+    assert.strictEqual(delActiveUploadRes.status, 409, '11b.1 DELETE /uploads/:fileId returns 409 when referenced by active scan');
+    assert(fs.existsSync(upActivePath), '11b.2 Active upload file preserved on disk');
+    assert((await storage.uploads.getUpload(upActiveId)) !== null, '11b.3 Active upload metadata preserved on 409 conflict');
+
+    // Create a COMPLETED scan referencing a second upload -> shared media must stay intact while upload metadata is removed
+    const upCompletedPath = path.join(tempUploads, `up_completed_${Date.now()}.mp4`);
+    fs.writeFileSync(upCompletedPath, 'COMPLETED_SHARED_UPLOAD');
+    const upCompletedId = `up_comp_${Date.now()}`;
+    await storage.uploads.recordUpload({
+      fileId: upCompletedId,
+      userId: userA.id,
+      filename: 'up_completed.mp4',
+      filePath: upCompletedPath,
+      fileSize: 23,
+      type: 'video',
+      createdAt: new Date().toISOString(),
+    });
+    const completedScanRefId = `scan_ref_comp_${Date.now()}`;
+    await storage.scans.createScan({
+      id: completedScanRefId,
+      userId: userA.id,
+      videoTitle: 'Referencing Completed Scan',
+      videoFilename: 'up_completed.mp4',
+      videoPath: upCompletedPath,
+      scanMode: 'standard',
+      status: 'COMPLETED',
+      currentStage: 'Risk report',
+      completedStages: ['Upload', 'Risk report'],
+      creditsUsed: 1,
+      createdAt: new Date().toISOString(),
+    });
+    const delSharedUploadRes = await fetch(`${baseUrl}/uploads/${upCompletedId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${sessionTokenA}` },
+    });
+    assert.strictEqual(delSharedUploadRes.status, 200, '11b.4 DELETE /uploads/:fileId returns 200 for completed scan upload');
+    const delSharedJson = await delSharedUploadRes.json();
+    assert.strictEqual(delSharedJson.sharedMediaPreserved, true, '11b.5 Reports sharedMediaPreserved=true');
+    assert(fs.existsSync(upCompletedPath), '11b.6 Shared media file kept on disk for existing completed scan');
+    assert.strictEqual(await storage.uploads.getUpload(upCompletedId), null, '11b.7 Upload metadata deleted');
+    await storage.scans.deleteScan(activeScanRefId);
+    await storage.scans.deleteScan(completedScanRefId);
+    await storage.uploads.deleteUpload(upActiveId);
+    if (fs.existsSync(upActivePath)) fs.unlinkSync(upActivePath);
+    if (fs.existsSync(upCompletedPath)) fs.unlinkSync(upCompletedPath);
+
+    // Unlink failure (directory target causes EISDIR/EPERM on fs.unlinkSync even under root): returns 500 and preserves DB record
+    const upDirFailPath = path.join(tempUploads, `up_unlink_fail_${Date.now()}`);
+    fs.mkdirSync(upDirFailPath, { recursive: true });
+    fs.writeFileSync(path.join(upDirFailPath, 'lock.txt'), 'locked');
+    const upFailId = `up_fail_${Date.now()}`;
+    await storage.uploads.recordUpload({
+      fileId: upFailId,
+      userId: userA.id,
+      filename: 'up_fail.mp4',
+      filePath: upDirFailPath,
+      fileSize: 100,
+      type: 'video',
+      createdAt: new Date().toISOString(),
+    });
+    const delUnlinkFailRes = await fetch(`${baseUrl}/uploads/${upFailId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${sessionTokenA}` },
+    });
+    assert.strictEqual(delUnlinkFailRes.status, 500, '11b.8 Unlink failure returns 500 error');
+    assert((await storage.uploads.getUpload(upFailId)) !== null, '11b.9 DB upload row preserved when unlink fails');
+    await storage.uploads.deleteUpload(upFailId);
+    fs.rmSync(upDirFailPath, { recursive: true, force: true });
+
+    // 11c. Parent scan deletion cascade & nullification parity across SQLite & InMemory
+    const verifyCascadeParity = async (label: string, repo: SqliteStorageRepository | InMemoryStorageRepository) => {
+      const u = await repo.users.createUser(`casc_${label}_${Date.now()}@example.com`, 'h', undefined, 20, 'creator');
+      const pScanId = `parent_${label}_${Date.now()}`;
+      const cScanId = `child_${label}_${Date.now()}`;
+      await repo.scans.createScan({
+        id: pScanId, userId: u.id, videoTitle: 'Parent', videoFilename: 'p.mp4', videoPath: '', scanMode: 'standard', status: 'COMPLETED', currentStage: 'Risk report', completedStages: ['Upload'], creditsUsed: 2, createdAt: '2026-06-05T10:00:00.000Z',
+      });
+      await repo.scans.createScan({
+        id: cScanId, userId: u.id, videoTitle: 'Child', videoFilename: 'c.mp4', videoPath: '', scanMode: 'standard', status: 'COMPLETED', currentStage: 'Risk report', completedStages: ['Upload'], creditsUsed: 2, parentScanId: pScanId, isRescan: true, createdAt: '2026-06-05T10:05:00.000Z',
+      });
+      await repo.usage.recordUsage(u.id, pScanId, 1, 2, 'standard', { systemBypass: true });
+      await repo.scans.saveComparison({
+        originalScanId: pScanId,
+        revisedScanId: cScanId,
+        originalRisk: 'NEEDS_REVIEW',
+        revisedRisk: 'LOW_RISK',
+        originalSignalsCount: 1,
+        revisedSignalsCount: 0,
+        signalsDelta: -1,
+        resolvedIssues: ['Fixed'],
+        remainingIssues: [],
+        improvements: [],
+        comparisonSummary: 'Verified',
+        originalRatios: { originalContribution: null, reusedContent: 10 },
+        revisedRatios: { originalContribution: null, reusedContent: 0 },
+      }, { systemBypass: true });
+      await repo.detectionHistory.appendEvents(cScanId, [{
+        scanId: cScanId,
+        userId: u.id,
+        parentScanId: pScanId,
+        comparisonScanId: pScanId,
+        detectionType: 'reused_content',
+        detectionKey: 'k_casc',
+        resultStatus: 'Resolved',
+        processingVersion: '2b.1.0',
+        idempotencyKey: `dh_casc_${label}`,
+      }], { systemBypass: true });
+
+      const delOk = await repo.scans.deleteScan(pScanId);
+      assert.strictEqual(delOk, true, `11c ${label} parent scan deleted`);
+      assert.strictEqual(await repo.scans.getComparison(cScanId), null, `11c ${label} dangling comparison deleted`);
+      const survivingChild = await repo.scans.getScan(cScanId);
+      assert(survivingChild !== null && !survivingChild.parentScanId, `11c ${label} child scan preserved with cleared parentScanId`);
+      const childHist = await repo.detectionHistory.getHistoryByScan(cScanId, u.id);
+      assert(childHist.length === 1 && !childHist[0].parentScanId && !childHist[0].comparisonScanId, `11c ${label} detection history nullified dangling pointers`);
+      const usageAfter = await repo.usage.getUsageStats(u.id);
+      assert(usageAfter.scanCount === 1 && usageAfter.totalCredits === 2, `11c ${label} billing usage ledger preserved after scan deletion`);
+    };
+    const isoSqliteRepo = new SqliteStorageRepository(path.join(tempDir, 'cascade_parity.db'));
+    const isoMemRepo = new InMemoryStorageRepository(path.join(tempDir, 'cascade_parity.json'));
+    await verifyCascadeParity('SQLite', isoSqliteRepo);
+    await verifyCascadeParity('InMemory', isoMemRepo);
+
+    // 11d. Account deletion DB failure recovery -> CLEANUP_PENDING -> Retention sweep purge
+    const accUser = await isoSqliteRepo.users.createUser(`acc_fail_${Date.now()}@example.com`, 'h', undefined, 10, 'creator');
+    const accVidPath = path.join(tempDir, 'acc_fail_video.mp4');
+    fs.writeFileSync(accVidPath, 'ACC_FAIL_VIDEO');
+    const accScanId = `scan_acc_fail_${Date.now()}`;
+    await isoSqliteRepo.scans.createScan({
+      id: accScanId, userId: accUser.id, videoTitle: 'Acc Fail', videoFilename: 'acc_fail_video.mp4', videoPath: accVidPath, scanMode: 'standard', status: 'COMPLETED', currentStage: 'Risk report', completedStages: ['Upload'], creditsUsed: 1, createdAt: '2026-06-05T10:00:00.000Z',
+    });
+    const accFailRes = await executePermanentAccountDeletion(accUser, {
+      storage: isoSqliteRepo,
+      uploadDir: tempDir,
+      failDbDeletionForTest: true,
+    });
+    assert.strictEqual(accFailRes.ok, false, '11d Account deletion fails closed when DB deletion errors');
+    assert.strictEqual(accFailRes.code, 'ACCOUNT_DELETION_DB_FAILED', '11d Reports ACCOUNT_DELETION_DB_FAILED');
+    assert(!fs.existsSync(accVidPath), '11d Unshared media file removed prior to DB failure');
+    const recoveryScan = await isoSqliteRepo.scans.getScan(accScanId);
+    assert(recoveryScan?.status === 'CLEANUP_PENDING' && (recoveryScan?.metadata as any)?.mediaCleaned === true, '11d Scan marked CLEANUP_PENDING with mediaCleaned=true');
+    const accRet = new RetentionService({
+      storage: isoSqliteRepo,
+      uploadDir: tempDir,
+      env: { ...process.env, RETENTION_CLEANUP_ENABLED: 'true' },
+    });
+    const accSweep = await accRet.runCleanupSweep();
+    assert(accSweep.pendingScansPurged >= 1 && (await isoSqliteRepo.scans.getScan(accScanId)) === null, '11d Retention sweep reconciles and purges CLEANUP_PENDING scan');
+    await isoSqliteRepo.close();
+
+    console.log('  ✅ PASS: All Phase 2B retention, cascade parity, and upload deletion tests verified.');
 
     console.log('======================================================');
     console.log('TEST SUITE 11 COMPLETE: All Deletion & Billing assertions passed!');
