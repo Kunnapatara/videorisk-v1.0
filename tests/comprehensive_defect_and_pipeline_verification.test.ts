@@ -976,8 +976,10 @@ export async function runComprehensiveDefectAndPipelineTests() {
       const rescanJob = await rescanRes.json();
       assert(rescanJob.isRescan === true, '7.3 Rescan job marked as isRescan: true');
       assert(rescanJob.parentScanId === initialJob.id, '7.3 Rescan references initial parent scan');
-      assert(fs.existsSync(rescanJob.videoPath), '7.3 Revised media file exists on disk');
-      assert(!rescanJob.videoPath.includes('VIDEORISK_RESCAN_CONTAINER'), '7.3 Real media stored, NOT dummy VIDEORISK_RESCAN_CONTAINER');
+      assert(rescanJob.videoPath === '[REDACTED_PATH]', '7.3 API response redacts host videoPath');
+      const storedRescanJob = await storage.scans.getScan(rescanJob.id);
+      assert(Boolean(storedRescanJob?.videoPath) && fs.existsSync(storedRescanJob!.videoPath), '7.3 Revised media file exists on disk');
+      assert(!storedRescanJob!.videoPath.includes('VIDEORISK_RESCAN_CONTAINER'), '7.3 Real media stored, NOT dummy VIDEORISK_RESCAN_CONTAINER');
     } finally {
       server.close();
     }

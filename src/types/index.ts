@@ -948,6 +948,13 @@ export type FingerprintType =
   | 'visual_dhash_sequence'
   | 'audio_spectral_sequence';
 
+export type FingerprintIntegrityStatus =
+  | 'VERIFIED'
+  | 'UNVERIFIED_MISSING_HASH'
+  | 'UNSUPPORTED_VERSION'
+  | 'HASH_MISMATCH'
+  | 'INVALID_PAYLOAD';
+
 export interface FingerprintRecord {
   id: string;
   scanId: string;
@@ -964,6 +971,9 @@ export interface FingerprintRecord {
     | Record<string, unknown>;
   provenance: string;
   sourceStage: ScanStage | string;
+  integrityStatus?: FingerprintIntegrityStatus;
+  integrityVerified?: boolean;
+  integrityReason?: string;
   createdAt: string;
   updatedAt: string;
 }

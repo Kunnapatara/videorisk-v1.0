@@ -28,7 +28,16 @@ import {
   cleanupScanFrameDirectories,
   cleanupMediaPaths,
 } from '../services/mediaCleanupService';
-import { sanitizeEvidenceRecordForApi } from '../services/intelligenceRepositoryService';
+import {
+  sanitizeChannelRecordForApi,
+  sanitizeComparisonForApi,
+  sanitizeDetectionHistoryEventForApi,
+  sanitizeErrorMessageForApi,
+  sanitizeEvidenceRecordForApi,
+  sanitizeFingerprintForApi,
+  sanitizeReportForApi,
+  sanitizeScanForApi,
+} from '../services/intelligenceRepositoryService';
 import { executePermanentAccountDeletion } from '../services/accountDeletionService';
 import {
   isProductionEnvironment,
@@ -138,9 +147,9 @@ const uploadVideoMiddleware: RequestHandler = (req, res, next) => {
         if (err.code === 'LIMIT_FILE_SIZE') {
           return res.status(400).json({ error: 'Video file size exceeds 500 MB limit.' });
         }
-        return res.status(400).json({ error: `Upload error: ${err.message}` });
+        return res.status(400).json({ error: `Upload error: ${sanitizeErrorMessageForApi(err.message, 'Invalid upload.')}` });
       }
-      return res.status(400).json({ error: err.message || 'Invalid upload.' });
+      return res.status(400).json({ error: sanitizeErrorMessageForApi(err.message, 'Invalid upload.') });
     }
     next();
   });
@@ -157,9 +166,9 @@ const uploadThumbnailMiddleware: RequestHandler = (req, res, next) => {
         if (err.code === 'LIMIT_FILE_SIZE') {
           return res.status(400).json({ error: 'Thumbnail file size exceeds 10 MB limit.' });
         }
-        return res.status(400).json({ error: `Upload error: ${err.message}` });
+        return res.status(400).json({ error: `Upload error: ${sanitizeErrorMessageForApi(err.message, 'Invalid upload.')}` });
       }
-      return res.status(400).json({ error: err.message || 'Invalid upload.' });
+      return res.status(400).json({ error: sanitizeErrorMessageForApi(err.message, 'Invalid upload.') });
     }
     next();
   });
@@ -2185,7 +2194,7 @@ apiRouter.post('/billing/checkout', async (req: Request, res: Response) => {
     const statusCode = (err.statusCode && err.statusCode >= 400 && err.statusCode < 600 && err.statusCode !== 401)
       ? err.statusCode
       : 400;
-    res.status(statusCode).json({ error: err.message || 'Failed to create checkout session.' });
+    res.status(statusCode).json({ error: sanitizeErrorMessageForApi(err.message, 'Failed to create checkout session.') });
   }
 });
 
@@ -2215,7 +2224,7 @@ apiRouter.post('/billing/webhook', async (req: Request, res: Response) => {
     res.json(result);
   } catch (err: any) {
     console.error('[API Webhook Error]', err.message);
-    res.status(400).json({ error: err.message });
+    res.status(400).json({ error: sanitizeErrorMessageForApi(err.message, 'Webhook processing failed.') });
   }
 });
 
@@ -2265,7 +2274,7 @@ apiRouter.get('/billing/session-status', async (req: Request, res: Response) => 
     });
   } catch (err: any) {
     const statusCode = (err.statusCode && err.statusCode >= 400 && err.statusCode < 500 && err.statusCode !== 401) ? err.statusCode : 400;
-    res.status(statusCode).json({ error: err.message || 'Failed to verify session status.' });
+    res.status(statusCode).json({ error: sanitizeErrorMessageForApi(err.message, 'Failed to verify session status.') });
   }
 });
 
@@ -2280,7 +2289,7 @@ apiRouter.post('/billing/create-portal-session', async (req: Request, res: Respo
     res.json(portal);
   } catch (err: any) {
     const statusCode = (err.statusCode && err.statusCode >= 400 && err.statusCode < 600 && err.statusCode !== 401) ? err.statusCode : 500;
-    res.status(statusCode).json({ error: err.message || 'Failed to create customer portal session.' });
+    res.status(statusCode).json({ error: sanitizeErrorMessageForApi(err.message, 'Failed to create customer portal session.') });
   }
 });
 
@@ -2429,7 +2438,7 @@ apiRouter.post(
     }
     const rawMsg = typeof err?.message === 'string' ? err.message : '';
     const safeMsg = rawMsg && !rawMsg.includes(uploadDir)
-      ? rawMsg
+      ? sanitizeErrorMessageForApi(rawMsg, 'Failed to inspect uploaded video.')
       : 'Failed to inspect uploaded video.';
     res.status(400).json({ error: safeMsg });
   }
@@ -2476,7 +2485,7 @@ apiRouter.post('/uploads/thumbnail', requireAuthMiddleware, uploadThumbnailMiddl
     if (req.file && fs.existsSync(req.file.path)) {
       try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
     }
-    res.status(400).json({ error: err.message || 'Failed to inspect uploaded thumbnail image.' });
+    res.status(400).json({ error: sanitizeErrorMessageForApi(err?.message, 'Failed to inspect uploaded thumbnail image.') });
   }
 });
 
@@ -2487,7 +2496,7 @@ apiRouter.get('/channel/profile', async (req: Request, res: Response) => {
     if (!user) return;
 
     const profile = await storage.channelProfiles.getProfile(user.id);
-    res.json(profile);
+    res.json(sanitizeChannelRecordForApi(profile));
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to retrieve channel context profile.' });
   }
@@ -2499,7 +2508,7 @@ apiRouter.put('/channel/profile', async (req: Request, res: Response) => {
     if (!user) return;
 
     const updated = await storage.channelProfiles.saveProfile(user.id, req.body);
-    res.json(updated);
+    res.json(sanitizeChannelRecordForApi(updated));
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to save channel context profile.' });
   }
@@ -2544,7 +2553,7 @@ apiRouter.get('/channel/patterns', async (req: Request, res: Response) => {
       updatedAt: record.updatedAt
     };
 
-    res.json(response);
+    res.json(sanitizeChannelRecordForApi(response));
   } catch (err: any) {
     console.error('[API] Failed to compute cross-video patterns:', err);
     res.status(500).json({ error: 'Failed to compute cross-video patterns.' });
@@ -2559,7 +2568,7 @@ apiRouter.get('/channel/intelligence', async (req: Request, res: Response) => {
 
     const recompute = req.query.recompute === 'true' || req.query.refresh === 'true';
     const record = await channelIntelligenceEngine.aggregateChannelIntelligence(user.id, { recompute });
-    res.json(record);
+    res.json(sanitizeChannelRecordForApi(record));
   } catch (err: any) {
     console.error('[API] Failed to retrieve channel intelligence:', err);
     res.status(500).json({ error: 'Failed to retrieve channel intelligence.' });
@@ -2620,7 +2629,7 @@ apiRouter.get('/channel/comparison', async (req: Request, res: Response) => {
       }
     }
 
-    res.json({
+    res.json(sanitizeChannelRecordForApi({
       scanIdA,
       scanIdB,
       videoTitleA: scanA.videoTitle,
@@ -2630,7 +2639,7 @@ apiRouter.get('/channel/comparison', async (req: Request, res: Response) => {
       visualStatus: visRes.status,
       audioStatus: audRes.status,
       limitations: [visRes.limitations, audRes.limitations].filter(Boolean).join(' ')
-    });
+    }));
   } catch (err: any) {
     console.error('[API] Failed to compare scans:', err);
     res.status(500).json({ error: 'Failed to execute cross-video comparison.' });
@@ -2660,7 +2669,7 @@ apiRouter.get('/channel/temporal', async (req: Request, res: Response) => {
     const latestReport = await storage.scans.getReport(latestScan.id);
 
     const temporalResult = channelIntelligenceEngine.computeTemporalChanges(priorScan, latestScan, priorReport, latestReport);
-    res.json(temporalResult);
+    res.json(sanitizeChannelRecordForApi(temporalResult));
   } catch (err: any) {
     console.error('[API] Failed to compute temporal comparison:', err);
     res.status(500).json({ error: 'Failed to compute temporal comparison.' });
@@ -2873,12 +2882,12 @@ apiRouter.post('/scans', async (req: Request, res: Response) => {
     // Launch background asynchronous analysis
     jobOrchestrator.startJob(scanId);
 
-    res.status(201).json(scanJob);
+    res.status(201).json(sanitizeScanForApi(scanJob));
   } catch (err: any) {
     const status = err?.name === 'MediaInspectionError' ? 400 : 500;
     const rawMsg = typeof err?.message === 'string' ? err.message : '';
     const safeMsg = status === 400 && rawMsg && !rawMsg.includes(uploadDir)
-      ? rawMsg
+      ? sanitizeErrorMessageForApi(rawMsg, 'Failed to create scan.')
       : 'Failed to create scan.';
     res.status(status).json({ error: safeMsg });
   }
@@ -2999,9 +3008,9 @@ apiRouter.post('/scans/demo', async (req: Request, res: Response) => {
     await storage.scans.createScan(scanJob);
     jobOrchestrator.startJob(scanId);
 
-    res.status(201).json(scanJob);
+    res.status(201).json(sanitizeScanForApi(scanJob));
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Failed to launch demo scan.' });
+    res.status(500).json({ error: sanitizeErrorMessageForApi(err?.message, 'Failed to launch demo scan.') });
   }
 });
 
@@ -3012,7 +3021,7 @@ apiRouter.get('/scans', async (req: Request, res: Response) => {
     if (!user) return;
 
     const scans = await storage.scans.getAllScans(user.id);
-    res.json(scans);
+    res.json(scans.map(sanitizeScanForApi));
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to retrieve scans.' });
   }
@@ -3031,7 +3040,7 @@ apiRouter.get('/scans/:id', async (req: Request, res: Response) => {
     if (scan.userId !== user.id) {
       return res.status(403).json({ error: 'Access denied: You do not own this scan.' });
     }
-    res.json(scan);
+    res.json(sanitizeScanForApi(scan));
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to retrieve scan status.' });
   }
@@ -3157,9 +3166,10 @@ apiRouter.get('/scans/:id/fingerprints', async (req: Request, res: Response) => 
       fingerprintType = req.query.fingerprintType as FingerprintType;
     }
 
-    const fingerprints = fingerprintType
+    const rawFingerprints = fingerprintType
       ? await storage.fingerprints.queryFingerprints(user.id, { scanId: scan.id, fingerprintType })
       : await storage.fingerprints.getFingerprintsByScan(scan.id, user.id);
+    const fingerprints = rawFingerprints.map(sanitizeFingerprintForApi);
 
     res.json({ scanId: scan.id, count: fingerprints.length, fingerprints });
   } catch (err: any) {
@@ -3197,7 +3207,7 @@ apiRouter.get('/scans/:id/detection-history', async (req: Request, res: Response
       ? Number(req.query.offset.trim())
       : 0;
 
-    const events = await storage.detectionHistory.getHistoryByScan(scan.id, user.id, {
+    const rawEvents = await storage.detectionHistory.getHistoryByScan(scan.id, user.id, {
       resultStatus,
       detectionType: typeof req.query.detectionType === 'string' && req.query.detectionType.trim()
         ? req.query.detectionType.trim().slice(0, 128)
@@ -3206,6 +3216,7 @@ apiRouter.get('/scans/:id/detection-history', async (req: Request, res: Response
       limit,
       offset,
     });
+    const events = rawEvents.map(sanitizeDetectionHistoryEventForApi);
     res.json({ scanId: scan.id, count: events.length, events });
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to retrieve scan detection history.' });
@@ -3243,7 +3254,7 @@ apiRouter.get('/detection-history', async (req: Request, res: Response) => {
       ? Number(req.query.offset.trim())
       : 0;
 
-    const events = await storage.detectionHistory.getHistoryByUser(user.id, {
+    const rawEvents = await storage.detectionHistory.getHistoryByUser(user.id, {
       scanId,
       resultStatus,
       detectionType: typeof req.query.detectionType === 'string' && req.query.detectionType.trim()
@@ -3256,6 +3267,7 @@ apiRouter.get('/detection-history', async (req: Request, res: Response) => {
       limit,
       offset,
     });
+    const events = rawEvents.map(sanitizeDetectionHistoryEventForApi);
     res.json({ count: events.length, events });
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to retrieve detection history.' });
@@ -3279,7 +3291,7 @@ apiRouter.get('/scans/:id/report', async (req: Request, res: Response) => {
     if (!report) {
       return res.status(404).json({ error: 'Report not yet generated or scan not found.' });
     }
-    res.json(report);
+    res.json(sanitizeReportForApi(report));
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to retrieve report.' });
   }
@@ -3397,7 +3409,7 @@ apiRouter.post('/scans/:id/rescan', requireAuthMiddleware, validateRescanAuthori
         try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
       }
       return res.status(400).json({
-        error: `Media validation failed: ${inspectErr.message || 'Invalid or unreadable media'}`
+        error: `Media validation failed: ${sanitizeErrorMessageForApi(inspectErr.message, 'Invalid or unreadable media')}`
       });
     }
 
@@ -3439,12 +3451,12 @@ apiRouter.post('/scans/:id/rescan', requireAuthMiddleware, validateRescanAuthori
     await storage.scans.createScan(rescanJob);
     jobOrchestrator.startJob(newScanId);
 
-    res.status(201).json(rescanJob);
+    res.status(201).json(sanitizeScanForApi(rescanJob));
   } catch (err: any) {
     if (req.file && fs.existsSync(req.file.path)) {
       try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
     }
-    res.status(500).json({ error: err.message || 'Failed to initiate re-scan.' });
+    res.status(500).json({ error: sanitizeErrorMessageForApi(err?.message, 'Failed to initiate re-scan.') });
   }
 });
 
@@ -3472,7 +3484,7 @@ apiRouter.get('/scans/:id/comparison', async (req: Request, res: Response) => {
         return res.status(403).json({ error: 'Access denied: Original scan in comparison belongs to another user.' });
       }
     }
-    res.json(comparison);
+    res.json(sanitizeComparisonForApi(comparison));
   } catch (err: any) {
     res.status(500).json({ error: 'Failed to retrieve comparison.' });
   }
@@ -3949,14 +3961,14 @@ apiRouter.use((err: any, _req: Request, res: Response, next: NextFunction) => {
     if (err.code === 'LIMIT_FILE_SIZE') {
       return res.status(400).json({ error: 'Uploaded file exceeds the allowed size limit.', code: err.code });
     }
-    return res.status(400).json({ error: `Upload error: ${err.message}`, code: err.code });
+    return res.status(400).json({ error: `Upload error: ${sanitizeErrorMessageForApi(err.message, 'Invalid upload.')}`, code: err.code });
   }
 
   const rawStatus = Number(err?.status ?? err?.statusCode);
   const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
   if (status < 500 && typeof err?.message === 'string' && err.message.trim()) {
     return res.status(status).json({
-      error: err.message,
+      error: sanitizeErrorMessageForApi(err.message, 'Bad request.'),
       code: typeof err.code === 'string' ? err.code : 'BAD_REQUEST',
     });
   }

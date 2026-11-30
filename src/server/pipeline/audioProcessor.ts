@@ -4536,7 +4536,7 @@ export class AudioProcessor {
               duration: c.duration,
               rms: parseFloat(c.rms.toFixed(1)),
               zcr: Math.round(c.zcr),
-              spectralProfile: c.spectralProfile.map(v => parseFloat(v.toFixed(3)))
+              spectralProfile: Array.from(c.spectralProfile, v => parseFloat(v.toFixed(3)))
             }))
           }
         }

@@ -1,9 +1,11 @@
 import {
+  FingerprintIntegrityStatus,
   FingerprintRecord,
   MediaMetadata,
   StoredAudioSignature,
   StoredVisualSignature,
 } from '../../types';
+import { verifyFingerprintPayloadIntegrity } from '../services/intelligenceRepositoryService';
 
 export type FingerprintVerificationStatus =
   | 'BYTE_IDENTICAL'
@@ -169,10 +171,19 @@ function isValidAudioSignature(item: unknown): item is StoredAudioSignature {
   );
 }
 
+export interface FingerprintIntegrityFailureDetail {
+  scanRole: 'baseline' | 'revised';
+  fingerprintType: FingerprintRecord['fingerprintType'];
+  status: FingerprintIntegrityStatus;
+  reason: string;
+}
+
 export interface FingerprintComparisonResult {
   status: FingerprintVerificationStatus;
   fingerprintsAvailable: boolean;
   versionCompatible: boolean;
+  payloadIntegrityVerified: boolean;
+  integrityFailures?: FingerprintIntegrityFailureDetail[];
   detectedOffsetSeconds: number;
   alignmentConfidence: number;
   visualMatchedRatio: number | null;
@@ -230,20 +241,25 @@ function estimateBestTemporalOffset(
     for (const ov of origVisual) {
       const targetT = ov.timestamp + cand;
       let bestSim = 0;
+      let bestDt = 2.5;
       let bestIdx = -1;
       for (let i = 0; i < revVisual.length; i++) {
         if (usedRevV.has(i)) continue;
-        if (Math.abs(revVisual[i].timestamp - targetT) <= 2.5) {
+        const dt = Math.abs(revVisual[i].timestamp - targetT);
+        if (dt <= 2.5) {
           const cmp = compareFrameSignatures(ov, revVisual[i]);
-          if (cmp.isMatch && cmp.similarity > bestSim) {
+          if (cmp.isMatch && (cmp.similarity > bestSim || (cmp.similarity === bestSim && dt < bestDt))) {
             bestSim = cmp.similarity;
+            bestDt = dt;
             bestIdx = i;
           }
         }
       }
       if (bestIdx >= 0) {
         usedRevV.add(bestIdx);
-        score += 1 + bestSim;
+        const isTexturedPair = ov.stdDevY >= 2.5 && revVisual[bestIdx].stdDevY >= 2.5;
+        const baseWeight = isTexturedPair ? 1 + bestSim : 0.15 * bestSim;
+        score += baseWeight - (bestDt / 2.5) * 0.05;
       }
     }
 
@@ -252,20 +268,23 @@ function estimateBestTemporalOffset(
       if (oa.rms < 50) continue;
       const targetS = oa.sec + cand;
       let bestSim = 0;
+      let bestDt = 2.5;
       let bestIdx = -1;
       for (let i = 0; i < revAudio.length; i++) {
         if (usedRevA.has(i)) continue;
-        if (Math.abs(revAudio[i].sec - targetS) <= 2.5) {
+        const dt = Math.abs(revAudio[i].sec - targetS);
+        if (dt <= 2.5) {
           const cmp = compareAudioChunkSignatures(oa, revAudio[i]);
-          if (cmp.isMatch && cmp.similarity > bestSim) {
+          if (cmp.isMatch && (cmp.similarity > bestSim || (cmp.similarity === bestSim && dt < bestDt))) {
             bestSim = cmp.similarity;
+            bestDt = dt;
             bestIdx = i;
           }
         }
       }
       if (bestIdx >= 0) {
         usedRevA.add(bestIdx);
-        score += 1 + bestSim;
+        score += 1 + bestSim - (bestDt / 2.5) * 0.05;
       }
     }
 
@@ -284,12 +303,34 @@ function computeAlignedVisualMatchRatio(
   origVisual: StoredVisualSignature[],
   revVisual: StoredVisualSignature[],
   offsetSeconds: number
-): { matchedRatio: number; matchedCount: number; comparableCount: number } {
+): {
+  matchedRatio: number;
+  coverageRatio: number;
+  matchedCount: number;
+  comparableCount: number;
+  texturedOrigCount: number;
+  texturedRevCount: number;
+  texturedMatchedCount: number;
+  allFlatVisual: boolean;
+} {
   if (origVisual.length === 0 || revVisual.length === 0) {
-    return { matchedRatio: 0, matchedCount: 0, comparableCount: 0 };
+    return {
+      matchedRatio: 0,
+      coverageRatio: 0,
+      matchedCount: 0,
+      comparableCount: 0,
+      texturedOrigCount: 0,
+      texturedRevCount: 0,
+      texturedMatchedCount: 0,
+      allFlatVisual: false,
+    };
   }
   const usedRev = new Set<number>();
   let matchedCount = 0;
+  let texturedMatchedCount = 0;
+  const texturedOrigCount = origVisual.filter((v) => v.stdDevY >= 2.5).length;
+  const texturedRevCount = revVisual.filter((v) => v.stdDevY >= 2.5).length;
+  const allFlatVisual = texturedOrigCount === 0 && texturedRevCount === 0;
 
   for (const ov of origVisual) {
     const expectedT = ov.timestamp + offsetSeconds;
@@ -308,14 +349,31 @@ function computeAlignedVisualMatchRatio(
     if (bestIdx >= 0) {
       usedRev.add(bestIdx);
       matchedCount++;
+      if (ov.stdDevY >= 2.5 && revVisual[bestIdx].stdDevY >= 2.5) {
+        texturedMatchedCount++;
+      }
     }
   }
 
-  const denom = Math.max(1, Math.min(origVisual.length, revVisual.length));
+  const denomMin = Math.max(1, Math.min(origVisual.length, revVisual.length));
+  const denomMax = Math.max(1, Math.max(origVisual.length, revVisual.length));
+  let matchedRatio = parseFloat((matchedCount / denomMin).toFixed(3));
+  const coverageRatio = parseFloat((matchedCount / denomMax).toFixed(3));
+
+  // Prevent flat/black fade frames from creating high match ratios when textured frames fail to match
+  if (texturedOrigCount >= 2 && texturedRevCount >= 2 && texturedMatchedCount === 0) {
+    matchedRatio = Math.min(matchedRatio, 0.15);
+  }
+
   return {
-    matchedRatio: parseFloat((matchedCount / denom).toFixed(3)),
+    matchedRatio,
+    coverageRatio,
     matchedCount,
-    comparableCount: denom,
+    comparableCount: denomMin,
+    texturedOrigCount,
+    texturedRevCount,
+    texturedMatchedCount,
+    allFlatVisual,
   };
 }
 
@@ -323,19 +381,26 @@ function computeAlignedAudioMatchRatio(
   origAudio: StoredAudioSignature[],
   revAudio: StoredAudioSignature[],
   offsetSeconds: number
-): { matchedRatio: number; matchedCount: number; comparableCount: number; allSilentOrTone: boolean } {
+): {
+  matchedRatio: number;
+  coverageRatio: number;
+  matchedCount: number;
+  comparableCount: number;
+  allSilentOrTone: boolean;
+} {
   if (origAudio.length === 0 || revAudio.length === 0) {
-    return { matchedRatio: 0, matchedCount: 0, comparableCount: 0, allSilentOrTone: false };
+    return { matchedRatio: 0, coverageRatio: 0, matchedCount: 0, comparableCount: 0, allSilentOrTone: false };
   }
 
   const activeOrig = origAudio.filter((c) => c.rms >= 50);
   const activeRev = revAudio.filter((c) => c.rms >= 50);
   if (activeOrig.length === 0 && activeRev.length === 0) {
-    return { matchedRatio: 0, matchedCount: 0, comparableCount: 0, allSilentOrTone: true };
+    return { matchedRatio: 0, coverageRatio: 0, matchedCount: 0, comparableCount: 0, allSilentOrTone: true };
   }
   if (activeOrig.length === 0 || activeRev.length === 0) {
     return {
       matchedRatio: 0,
+      coverageRatio: 0,
       matchedCount: 0,
       comparableCount: Math.max(activeOrig.length, activeRev.length),
       allSilentOrTone: false,
@@ -365,11 +430,13 @@ function computeAlignedAudioMatchRatio(
     }
   }
 
-  const denom = Math.max(1, Math.min(activeOrig.length, activeRev.length));
+  const denomMin = Math.max(1, Math.min(activeOrig.length, activeRev.length));
+  const denomMax = Math.max(1, Math.max(activeOrig.length, activeRev.length));
   return {
-    matchedRatio: parseFloat((matchedCount / denom).toFixed(3)),
+    matchedRatio: parseFloat((matchedCount / denomMin).toFixed(3)),
+    coverageRatio: parseFloat((matchedCount / denomMax).toFixed(3)),
     matchedCount,
-    comparableCount: denom,
+    comparableCount: denomMin,
     allSilentOrTone: false,
   };
 }
@@ -384,6 +451,7 @@ export function evaluateFingerprintPair(
     status: 'NOT_AVAILABLE',
     fingerprintsAvailable: false,
     versionCompatible: true,
+    payloadIntegrityVerified: true,
     detectedOffsetSeconds: 0,
     alignmentConfidence: 0,
     visualMatchedRatio: null,
@@ -409,6 +477,7 @@ export function evaluateFingerprintPair(
     return {
       ...emptyResult,
       status: 'MISSING_OR_CORRUPTED',
+      payloadIntegrityVerified: false,
       summary: 'Neither baseline nor revised scan has persisted fingerprints.',
       incompatibleReason: 'persisted fingerprints missing for both baseline and revised scans',
     };
@@ -419,6 +488,7 @@ export function evaluateFingerprintPair(
       ...emptyResult,
       fingerprintsAvailable: true,
       versionCompatible: false,
+      payloadIntegrityVerified: false,
       status: 'MISSING_OR_CORRUPTED',
       summary: 'Persisted fingerprints missing on one scan version.',
       incompatibleReason:
@@ -435,11 +505,60 @@ export function evaluateFingerprintPair(
   const origAudFp = pickLatestFingerprint(origList, 'audio_spectral_sequence');
   const revAudFp = pickLatestFingerprint(revList, 'audio_spectral_sequence');
 
-  const isShaSame =
-    Boolean(origShaFp && revShaFp) &&
-    origShaFp!.fingerprintHash.trim().toLowerCase() === revShaFp!.fingerprintHash.trim().toLowerCase();
+  // Strictly verify cryptographic payload integrity & algorithm/version allowlist for every present fingerprint
+  const recordsToVerify: Array<{ scanRole: 'baseline' | 'revised'; fp?: FingerprintRecord }> = [
+    { scanRole: 'baseline', fp: origShaFp },
+    { scanRole: 'revised', fp: revShaFp },
+    { scanRole: 'baseline', fp: origVisFp },
+    { scanRole: 'revised', fp: revVisFp },
+    { scanRole: 'baseline', fp: origAudFp },
+    { scanRole: 'revised', fp: revAudFp },
+  ];
 
-  // Check version & algorithm compatibility for visual fingerprints
+  const integrityFailures: FingerprintIntegrityFailureDetail[] = [];
+  for (const entry of recordsToVerify) {
+    if (!entry.fp) continue;
+    const evalRes = verifyFingerprintPayloadIntegrity(entry.fp);
+    if (!evalRes.verified) {
+      integrityFailures.push({
+        scanRole: entry.scanRole,
+        fingerprintType: entry.fp.fingerprintType,
+        status: evalRes.status,
+        reason: evalRes.reason || `Fingerprint ${entry.fp.fingerprintType} failed integrity verification.`,
+      });
+    }
+  }
+
+  const unsupportedFailure = integrityFailures.find((f) => f.status === 'UNSUPPORTED_VERSION');
+  if (unsupportedFailure) {
+    return {
+      ...emptyResult,
+      fingerprintsAvailable: true,
+      versionCompatible: false,
+      payloadIntegrityVerified: false,
+      integrityFailures,
+      status: 'INCOMPATIBLE_VERSION',
+      summary: unsupportedFailure.reason,
+      incompatibleReason: unsupportedFailure.reason,
+    };
+  }
+
+  if (integrityFailures.length > 0) {
+    const primary = integrityFailures[0];
+    const summaryReason = `${primary.scanRole} ${primary.fingerprintType} failed payload integrity (${primary.status}): ${primary.reason}`;
+    return {
+      ...emptyResult,
+      fingerprintsAvailable: true,
+      versionCompatible: false,
+      payloadIntegrityVerified: false,
+      integrityFailures,
+      status: 'MISSING_OR_CORRUPTED',
+      summary: summaryReason,
+      incompatibleReason: summaryReason,
+    };
+  }
+
+  // Check version & algorithm compatibility across baseline vs revised pairs
   if (origVisFp && revVisFp) {
     if (
       !SUPPORTED_VISUAL_ALGORITHMS.has(origVisFp.algorithm) ||
@@ -450,6 +569,7 @@ export function evaluateFingerprintPair(
         ...emptyResult,
         fingerprintsAvailable: true,
         versionCompatible: false,
+        payloadIntegrityVerified: false,
         status: 'INCOMPATIBLE_VERSION',
         summary: reason,
         incompatibleReason: reason,
@@ -463,6 +583,7 @@ export function evaluateFingerprintPair(
         ...emptyResult,
         fingerprintsAvailable: true,
         versionCompatible: false,
+        payloadIntegrityVerified: false,
         status: 'INCOMPATIBLE_VERSION',
         summary: reason,
         incompatibleReason: reason,
@@ -470,7 +591,6 @@ export function evaluateFingerprintPair(
     }
   }
 
-  // Check version & algorithm compatibility for audio fingerprints
   if (origAudFp && revAudFp) {
     if (
       !SUPPORTED_AUDIO_ALGORITHMS.has(origAudFp.algorithm) ||
@@ -481,6 +601,7 @@ export function evaluateFingerprintPair(
         ...emptyResult,
         fingerprintsAvailable: true,
         versionCompatible: false,
+        payloadIntegrityVerified: false,
         status: 'INCOMPATIBLE_VERSION',
         summary: reason,
         incompatibleReason: reason,
@@ -494,12 +615,17 @@ export function evaluateFingerprintPair(
         ...emptyResult,
         fingerprintsAvailable: true,
         versionCompatible: false,
+        payloadIntegrityVerified: false,
         status: 'INCOMPATIBLE_VERSION',
         summary: reason,
         incompatibleReason: reason,
       };
     }
   }
+
+  const isShaSame =
+    Boolean(origShaFp && revShaFp) &&
+    origShaFp!.fingerprintHash.trim().toLowerCase() === revShaFp!.fingerprintHash.trim().toLowerCase();
 
   // Parse & validate payloads
   const origVisualRaw = origVisFp?.payload;
@@ -521,6 +647,7 @@ export function evaluateFingerprintPair(
       ...emptyResult,
       fingerprintsAvailable: true,
       versionCompatible: false,
+      payloadIntegrityVerified: false,
       status: 'MISSING_OR_CORRUPTED',
       summary: reason,
       incompatibleReason: reason,
@@ -545,6 +672,7 @@ export function evaluateFingerprintPair(
       status: 'BYTE_IDENTICAL',
       fingerprintsAvailable: true,
       versionCompatible: true,
+      payloadIntegrityVerified: true,
       detectedOffsetSeconds: 0,
       alignmentConfidence: 1,
       visualMatchedRatio: origVisualSigs.length > 0 && revVisualSigs.length > 0 ? 1 : null,
@@ -584,6 +712,28 @@ export function evaluateFingerprintPair(
     };
   }
 
+  const activeOrigAudioCount = origAudioSigs.filter((c) => c.rms >= 50).length;
+  const activeRevAudioCount = revAudioSigs.filter((c) => c.rms >= 50).length;
+  const sufficientVisualSample = origVisualSigs.length >= 2 && revVisualSigs.length >= 2;
+  const sufficientAudioSample = activeOrigAudioCount >= 2 && activeRevAudioCount >= 2;
+
+  if (!sufficientVisualSample && !sufficientAudioSample) {
+    const reason =
+      'insufficient perceptual fingerprint sample coverage (<2 visual frames and <2 active audio chunks) to verify media continuity';
+    return {
+      ...emptyResult,
+      fingerprintsAvailable: true,
+      versionCompatible: false,
+      status: 'MISSING_OR_CORRUPTED',
+      summary: reason,
+      incompatibleReason: reason,
+      origVisualSigs,
+      revVisualSigs,
+      origAudioSigs,
+      revAudioSigs,
+    };
+  }
+
   const { offsetSeconds } = estimateBestTemporalOffset(
     origVisualSigs,
     revVisualSigs,
@@ -598,14 +748,39 @@ export function evaluateFingerprintPair(
     ? computeAlignedAudioMatchRatio(origAudioSigs, revAudioSigs, offsetSeconds)
     : null;
 
-  const visualMatchedRatio = visualStats ? visualStats.matchedRatio : null;
+  const visualMatchedRatio =
+    visualStats && !visualStats.allFlatVisual ? visualStats.matchedRatio : null;
   const audioMatchedRatio =
     audioStats && !audioStats.allSilentOrTone ? audioStats.matchedRatio : null;
 
-  const visualMatched = visualMatchedRatio !== null && visualMatchedRatio >= 0.45;
-  const audioMatched = audioMatchedRatio !== null && audioMatchedRatio >= 0.65;
-  const visualUnchanged = visualMatchedRatio !== null && visualMatchedRatio >= 0.9;
-  const audioUnchanged = audioMatchedRatio !== null && audioMatchedRatio >= 0.9;
+  // Reject uninformative all-flat / all-silent uploads fail-closed
+  if (visualMatchedRatio === null && audioMatchedRatio === null) {
+    const reason = visualStats?.allFlatVisual
+      ? 'all-flat visual frames and silent/tonal audio provide insufficient perceptual signal to verify media identity'
+      : 'perceptual visual and audio signals lack comparable non-silent structure';
+    return {
+      ...emptyResult,
+      fingerprintsAvailable: true,
+      versionCompatible: false,
+      status: 'MISSING_OR_CORRUPTED',
+      summary: reason,
+      incompatibleReason: reason,
+      origVisualSigs,
+      revVisualSigs,
+      origAudioSigs,
+      revAudioSigs,
+    };
+  }
+
+  const visCov = visualStats?.coverageRatio ?? 0;
+  const audCov = audioStats?.coverageRatio ?? 0;
+
+  const visualMatched = visualMatchedRatio !== null && visualMatchedRatio >= 0.45 && visCov >= 0.25;
+  const audioMatched = audioMatchedRatio !== null && audioMatchedRatio >= 0.65 && audCov >= 0.25;
+  const visualUnchanged =
+    visualMatchedRatio !== null && visualMatchedRatio >= 0.9 && visCov >= 0.78;
+  const audioUnchanged =
+    audioMatchedRatio !== null && audioMatchedRatio >= 0.9 && audCov >= 0.78;
 
   // Cross-modal disagreement: one modality strongly matches (>=0.70) while the other completely diverges (<0.20)
   const hasStrongVisual = visualMatchedRatio !== null && visualMatchedRatio >= 0.7;
@@ -657,6 +832,7 @@ export function evaluateFingerprintPair(
     status,
     fingerprintsAvailable: true,
     versionCompatible: true,
+    payloadIntegrityVerified: true,
     detectedOffsetSeconds: offsetSeconds,
     alignmentConfidence,
     visualMatchedRatio,
@@ -716,7 +892,15 @@ export function assessIssueResolutionWithFingerprints(params: {
   // Inspect visual window & outside context
   const checkVisualWindow = () => {
     if (fpResult.origVisualSigs.length === 0 || fpResult.revVisualSigs.length === 0) {
-      return { hasData: false, windowUnchanged: false, outsideMatched: false, outsideCount: 0, suffixMatched: false };
+      return {
+        hasData: false,
+        windowUnchanged: false,
+        partialRetention: false,
+        warpedClusterRetention: false,
+        outsideMatched: false,
+        outsideCount: 0,
+        suffixMatched: false,
+      };
     }
     const inWinOrig = fpResult.origVisualSigs.filter(
       (s) => s.timestamp >= winStart - 1.5 && s.timestamp <= winEnd + 1.5
@@ -736,26 +920,72 @@ export function assessIssueResolutionWithFingerprints(params: {
     const windowUnchanged =
       inWinOrig.length > 0 && inWinRev.length > 0 && winMatchCount / inWinOrig.length >= 0.8;
 
+    // Core defect span (tighter padding to prevent adjacent non-defect frames from tripping partial retention on excision)
+    const coreOrig = fpResult.origVisualSigs.filter(
+      (s) => s.timestamp >= Math.max(0, winStart - 0.5) && s.timestamp <= winEnd + 0.5
+    );
+    let coreMatchCount = 0;
+    for (const ov of coreOrig) {
+      const targetT = ov.timestamp + offset;
+      const matched = inWinRev.some(
+        (rv) => Math.abs(rv.timestamp - targetT) <= 2.5 && compareFrameSignatures(ov, rv).isMatch
+      );
+      if (matched) coreMatchCount++;
+    }
+    const partialRetention =
+      coreOrig.length >= 3 && coreMatchCount >= 2 && coreMatchCount / coreOrig.length >= 0.35;
+
     const outsideOrig = fpResult.origVisualSigs.filter(
       (s) => s.timestamp < winStart - 1.5 || s.timestamp > winEnd + 1.5
     );
+    const reservedRevIndices = new Set<number>();
     let outsideMatchCount = 0;
+    const defectSpan = Math.max(0, winEnd - winStart);
+    const excisionShift = offset - defectSpan;
+
     for (const ov of outsideOrig) {
       const targetT = ov.timestamp + offset;
-      const matched = fpResult.revVisualSigs.some(
-        (rv) => Math.abs(rv.timestamp - targetT) <= 2.5 && compareFrameSignatures(ov, rv).isMatch
-      );
+      const isSuffix = ov.timestamp > winEnd + 1.0;
+      let matched = false;
+      for (let i = 0; i < fpResult.revVisualSigs.length; i++) {
+        const rv = fpResult.revVisualSigs[i];
+        const dtPrimary = Math.abs(rv.timestamp - targetT);
+        const dtExcision = isSuffix ? Math.abs(rv.timestamp - (ov.timestamp + excisionShift)) : Infinity;
+        if ((dtPrimary <= 2.5 || dtExcision <= 2.5) && compareFrameSignatures(ov, rv).isMatch) {
+          reservedRevIndices.add(i);
+          if (dtPrimary <= 2.5) matched = true;
+        }
+      }
       if (matched) outsideMatchCount++;
     }
     const outsideMatched =
       outsideOrig.length > 0 && outsideMatchCount / outsideOrig.length >= 0.45;
 
+    // Detect shifted/split-edited or speed-warped defect cluster in remaining unreserved revised frames
+    let warpedSeqMatches = 0;
+    if (coreOrig.length >= 3 && !windowUnchanged && !partialRetention) {
+      let minRevIdx = 0;
+      for (const ov of coreOrig) {
+        if (ov.stdDevY < 2.5) continue;
+        for (let i = minRevIdx; i < fpResult.revVisualSigs.length; i++) {
+          if (reservedRevIndices.has(i)) continue;
+          const rv = fpResult.revVisualSigs[i];
+          if (rv.stdDevY < 2.5) continue;
+          if (compareFrameSignatures(ov, rv).isMatch) {
+            warpedSeqMatches++;
+            minRevIdx = i + 1;
+            break;
+          }
+        }
+      }
+    }
+    const warpedClusterRetention =
+      coreOrig.length >= 3 && warpedSeqMatches >= 3 && warpedSeqMatches / coreOrig.length >= 0.5;
+
     // Post-defect suffix alignment (handles trimmed/excised segment where suffix shifts earlier by ~(winEnd - winStart))
     const suffixOrig = fpResult.origVisualSigs.filter((s) => s.timestamp > winEnd + 1.0);
     let suffixMatched = false;
     if (suffixOrig.length > 0) {
-      const defectSpan = Math.max(0, winEnd - winStart);
-      const excisionShift = offset - defectSpan;
       let sufMatches = 0;
       for (const sv of suffixOrig) {
         const expectedA = sv.timestamp + offset;
@@ -774,6 +1004,8 @@ export function assessIssueResolutionWithFingerprints(params: {
     return {
       hasData: true,
       windowUnchanged,
+      partialRetention,
+      warpedClusterRetention,
       outsideMatched,
       outsideCount: outsideOrig.length,
       suffixMatched,
@@ -785,7 +1017,15 @@ export function assessIssueResolutionWithFingerprints(params: {
     const activeOrig = fpResult.origAudioSigs.filter((s) => s.rms >= 50);
     const activeRev = fpResult.revAudioSigs.filter((s) => s.rms >= 50);
     if (activeOrig.length === 0 || activeRev.length === 0) {
-      return { hasData: false, windowUnchanged: false, outsideMatched: false, outsideCount: 0, suffixMatched: false };
+      return {
+        hasData: false,
+        windowUnchanged: false,
+        partialRetention: false,
+        warpedClusterRetention: false,
+        outsideMatched: false,
+        outsideCount: 0,
+        suffixMatched: false,
+      };
     }
     const inWinOrig = activeOrig.filter(
       (s) => s.sec >= winStart - 1.5 && s.sec <= winEnd + 1.5
@@ -805,25 +1045,66 @@ export function assessIssueResolutionWithFingerprints(params: {
     const windowUnchanged =
       inWinOrig.length > 0 && inWinRev.length > 0 && winMatchCount / inWinOrig.length >= 0.8;
 
+    const coreOrig = activeOrig.filter(
+      (s) => s.sec >= Math.max(0, winStart - 0.5) && s.sec <= winEnd + 0.5
+    );
+    let coreMatchCount = 0;
+    for (const oa of coreOrig) {
+      const targetS = oa.sec + offset;
+      const matched = inWinRev.some(
+        (ra) => Math.abs(ra.sec - targetS) <= 2.5 && compareAudioChunkSignatures(oa, ra).isMatch
+      );
+      if (matched) coreMatchCount++;
+    }
+    const partialRetention =
+      coreOrig.length >= 3 && coreMatchCount >= 2 && coreMatchCount / coreOrig.length >= 0.35;
+
     const outsideOrig = activeOrig.filter(
       (s) => s.sec < winStart - 1.5 || s.sec > winEnd + 1.5
     );
+    const reservedRevIndices = new Set<number>();
     let outsideMatchCount = 0;
+    const defectSpan = Math.max(0, winEnd - winStart);
+    const excisionShift = offset - defectSpan;
+
     for (const oa of outsideOrig) {
       const targetS = oa.sec + offset;
-      const matched = activeRev.some(
-        (ra) => Math.abs(ra.sec - targetS) <= 2.5 && compareAudioChunkSignatures(oa, ra).isMatch
-      );
+      const isSuffix = oa.sec > winEnd + 1.0;
+      let matched = false;
+      for (let i = 0; i < activeRev.length; i++) {
+        const ra = activeRev[i];
+        const dtPrimary = Math.abs(ra.sec - targetS);
+        const dtExcision = isSuffix ? Math.abs(ra.sec - (oa.sec + excisionShift)) : Infinity;
+        if ((dtPrimary <= 2.5 || dtExcision <= 2.5) && compareAudioChunkSignatures(oa, ra).isMatch) {
+          reservedRevIndices.add(i);
+          if (dtPrimary <= 2.5) matched = true;
+        }
+      }
       if (matched) outsideMatchCount++;
     }
     const outsideMatched =
       outsideOrig.length > 0 && outsideMatchCount / outsideOrig.length >= 0.5;
 
+    let warpedSeqMatches = 0;
+    if (coreOrig.length >= 3 && !windowUnchanged && !partialRetention) {
+      let minRevIdx = 0;
+      for (const oa of coreOrig) {
+        for (let i = minRevIdx; i < activeRev.length; i++) {
+          if (reservedRevIndices.has(i)) continue;
+          if (compareAudioChunkSignatures(oa, activeRev[i]).isMatch) {
+            warpedSeqMatches++;
+            minRevIdx = i + 1;
+            break;
+          }
+        }
+      }
+    }
+    const warpedClusterRetention =
+      coreOrig.length >= 3 && warpedSeqMatches >= 3 && warpedSeqMatches / coreOrig.length >= 0.5;
+
     const suffixOrig = activeOrig.filter((s) => s.sec > winEnd + 1.0);
     let suffixMatched = false;
     if (suffixOrig.length > 0) {
-      const defectSpan = Math.max(0, winEnd - winStart);
-      const excisionShift = offset - defectSpan;
       let sufMatches = 0;
       for (const sa of suffixOrig) {
         const expectedA = sa.sec + offset;
@@ -842,6 +1123,8 @@ export function assessIssueResolutionWithFingerprints(params: {
     return {
       hasData: true,
       windowUnchanged,
+      partialRetention,
+      warpedClusterRetention,
       outsideMatched,
       outsideCount: outsideOrig.length,
       suffixMatched,
@@ -873,6 +1156,20 @@ export function assessIssueResolutionWithFingerprints(params: {
         verifiable: false,
         reason:
           'visual dHash fingerprints inside flagged segment remain unchanged in revised media',
+      };
+    }
+    if (visWin.partialRetention) {
+      return {
+        verifiable: false,
+        reason:
+          'significant portion of flagged visual segment remains unchanged (partial edit cannot verify full resolution)',
+      };
+    }
+    if (visWin.warpedClusterRetention) {
+      return {
+        verifiable: false,
+        reason:
+          'flagged visual sequence remains present under shifted split-edit or speed-warped timing in revised media',
       };
     }
     if (fpResult.crossModalDisagreement && (fpResult.visualMatchedRatio ?? 0) < 0.2) {
@@ -909,6 +1206,20 @@ export function assessIssueResolutionWithFingerprints(params: {
           'spectral audio fingerprints inside flagged segment remain unchanged in revised media',
       };
     }
+    if (audWin.partialRetention) {
+      return {
+        verifiable: false,
+        reason:
+          'significant portion of flagged audio segment remains unchanged (partial edit cannot verify full resolution)',
+      };
+    }
+    if (audWin.warpedClusterRetention) {
+      return {
+        verifiable: false,
+        reason:
+          'flagged audio sequence remains present under shifted split-edit or speed-warped timing in revised media',
+      };
+    }
     if (fpResult.crossModalDisagreement) {
       return {
         verifiable: false,
@@ -924,6 +1235,13 @@ export function assessIssueResolutionWithFingerprints(params: {
       (audWin.suffixMatched || visWin.suffixMatched)
     ) {
       return { verifiable: true, excisionConfirmed: true };
+    }
+    if (audWin.outsideCount > 0 && !audWin.outsideMatched && (fpResult.visualMatchedRatio ?? 0) < 0.45) {
+      return {
+        verifiable: false,
+        reason:
+          'surrounding audio and visual context does not match baseline upload to confirm targeted edit',
+      };
     }
     return { verifiable: true };
   }

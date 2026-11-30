@@ -77,9 +77,14 @@ import { isProductionEnvironment } from '../config/environment';
 import { isVerifiedOwnerUser } from '../services/ownerAuth';
 import {
   EVIDENCE_INTEGRITY_HASH_VERSION,
+  buildCanonicalEvidenceMetadataJson,
   computeEvidenceIntegritySha256,
+  computeEvidenceIntegritySha256V1,
+  computeEvidenceIntegritySha256V2,
   deriveEvidenceStage,
-  evaluateEvidenceIntegrity
+  evaluateEvidenceIntegrity,
+  stableSerialize,
+  verifyFingerprintPayloadIntegrity,
 } from '../services/intelligenceRepositoryService';
 
 export interface MigrationRecord {
@@ -1099,7 +1104,7 @@ export class SqliteStorageRepository implements IStorageRepository {
                 typeof parsed?.timestampStart === 'number' ? parsed.timestampStart : null,
                 typeof parsed?.timestampEnd === 'number' ? parsed.timestampEnd : null,
                 parsed?.provenance || null,
-                computeEvidenceIntegritySha256(itemForHash),
+                computeEvidenceIntegritySha256V1(itemForHash),
                 fallbackCreated,
                 fallbackCreated,
                 row.row_id
@@ -2490,14 +2495,15 @@ export class SqliteStorageRepository implements IStorageRepository {
           }
           const normalized: EvidenceItem = { ...item, scanId };
           const stage = deriveEvidenceStage(normalized);
-          const integritySha256 = computeEvidenceIntegritySha256(normalized);
-          const metaJson = JSON.stringify({
-            uncertaintyReason: normalized.uncertaintyReason || 'NONE',
-            confidence: normalized.confidence === undefined ? null : normalized.confidence,
-            category: normalized.category || null,
-            severity: normalized.severity || null,
-            integrityHashVersion: EVIDENCE_INTEGRITY_HASH_VERSION,
+          const canonicalMeta = buildCanonicalEvidenceMetadataJson(
+            normalized,
+            EVIDENCE_INTEGRITY_HASH_VERSION
+          );
+          const integritySha256 = computeEvidenceIntegritySha256V2(normalized, {
+            stage,
+            metadataJson: canonicalMeta,
           });
+          const metaJson = JSON.stringify(canonicalMeta);
           stmt.run(
             normalized.id,
             scanId,
@@ -2666,7 +2672,7 @@ export class SqliteStorageRepository implements IStorageRepository {
           }
 
           const id = input.id || `fp_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-          const payloadJson = input.payload !== undefined ? JSON.stringify(input.payload) : null;
+          const payloadJson = input.payload !== undefined ? stableSerialize(input.payload) : null;
           stmt.run(
             id,
             scanId,
@@ -2759,7 +2765,7 @@ export class SqliteStorageRepository implements IStorageRepository {
         payload = undefined;
       }
     }
-    return {
+    const baseRecord: FingerprintRecord = {
       id: row.id,
       scanId: row.scan_id,
       userId: row.user_id,
@@ -2773,6 +2779,13 @@ export class SqliteStorageRepository implements IStorageRepository {
       sourceStage: row.source_stage,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
+    };
+    const integrity = verifyFingerprintPayloadIntegrity(baseRecord);
+    return {
+      ...baseRecord,
+      integrityStatus: integrity.status,
+      integrityVerified: integrity.verified,
+      ...(integrity.reason ? { integrityReason: integrity.reason } : {}),
     };
   }
 

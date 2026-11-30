@@ -1780,11 +1780,11 @@ export class VideoProcessor {
       fs.mkdirSync(tempDir, { recursive: true });
     }
 
-    // Sampling parameters: sample 1 fps for short videos (<= 30s) to reliably capture cut transitions and repetitions
+    // Sampling parameters: maintain 1 fps up to targetSamples (60s standard / 120s deep) so timeline shifts align cleanly
     const targetSamples = scanMode === 'deep' ? 120 : 60;
-    const sampleInterval = dur <= 30
+    const sampleInterval = dur <= targetSamples
       ? 1
-      : Math.max(1, parseFloat((dur / Math.min(targetSamples, Math.ceil(dur / 2))).toFixed(2)));
+      : Math.max(1, parseFloat((dur / targetSamples).toFixed(2)));
     const expectedSamples = Math.min(targetSamples, Math.max(1, Math.ceil(dur / sampleInterval)));
 
     const ffmpegResolution = resolveExecutable('ffmpeg', 'FFMPEG_PATH', process.env);

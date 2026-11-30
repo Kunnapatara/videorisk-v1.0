@@ -1,15 +1,33 @@
 import assert from 'assert';
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
+import crypto from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import express from 'express';
 import { videoProcessor } from '../src/server/pipeline/videoProcessor';
 import { mediaInspector } from '../src/server/pipeline/mediaInspector';
 import { policyIntelligenceEngine } from '../src/server/intelligence/policyIntelligence';
+import {
+  assessIssueResolutionWithFingerprints,
+  evaluateFingerprintPair,
+} from '../src/server/intelligence/fingerprintMatcher';
+import {
+  EVIDENCE_INTEGRITY_HASH_VERSION,
+  buildCanonicalEvidenceMetadataJson,
+  computeCanonicalFingerprintHash,
+  computeEvidenceIntegritySha256V1,
+  computeEvidenceIntegritySha256V2,
+  computeSha256Hex,
+  deriveEvidenceStage,
+  evaluateEvidenceIntegrity,
+  verifyFingerprintPayloadIntegrity,
+} from '../src/server/services/intelligenceRepositoryService';
+import { SqliteStorageRepository } from '../src/server/storage/sqliteStorage';
 import { storage } from '../src/server/storage';
 import { apiRouter } from '../src/server/routes/api';
-import { MediaMetadata, RiskReport, TopIssue, ScanJob, FingerprintRecord, StoredAudioSignature, StoredVisualSignature } from '../src/types';
+import { MediaMetadata, RiskReport, TopIssue, ScanJob, FingerprintRecord, StoredAudioSignature, StoredVisualSignature, EvidenceItem } from '../src/types';
 
 const execFileAsync = promisify(execFile);
 
@@ -2401,7 +2419,12 @@ export async function runEvidenceIntegrityRegressionTests() {
         fingerprintType: 'visual_dhash_sequence',
         algorithm: 'perceptual_hash_comparator',
         algorithmVersion: visVer,
-        fingerprintHash: `vis_${scanId}`,
+        fingerprintHash: computeSha256Hex({
+          type: 'visual_dhash_sequence',
+          algorithm: 'perceptual_hash_comparator',
+          algorithmVersion: visVer,
+          signatures: vis,
+        }),
         signatureCount: vis.length,
         payload: vis,
         provenance: 'test',
@@ -2416,7 +2439,12 @@ export async function runEvidenceIntegrityRegressionTests() {
         fingerprintType: 'audio_spectral_sequence',
         algorithm: 'subband_spectral_audio_fingerprint',
         algorithmVersion: '1.0.0',
-        fingerprintHash: `aud_${scanId}`,
+        fingerprintHash: computeSha256Hex({
+          type: 'audio_spectral_sequence',
+          algorithm: 'subband_spectral_audio_fingerprint',
+          algorithmVersion: '1.0.0',
+          signatures: aud,
+        }),
         signatureCount: aud.length,
         payload: aud,
         provenance: 'test',
@@ -2599,7 +2627,446 @@ export async function runEvidenceIntegrityRegressionTests() {
     assert.strictEqual(compCrossModal.mediaIdentity?.crossModalDisagreement, true, '19.7d Sets crossModalDisagreement=true');
     assert.strictEqual(compCrossModal.resolvedIssues.length, 0, '19.7e Cross-modal divergence blocks automated resolution');
 
-    console.log('  ✅ PASS: Case 19: Thumbnail OCR domain honesty & all fingerprint re-scan scenarios verified');
+    // 19.8 Phase 1: Fingerprint Payload Cryptographic Integrity Hardening
+    const validShaHex = 'a'.repeat(64);
+    const validMediaFp: FingerprintRecord = {
+      id: 'fp_sha_valid',
+      scanId: 's_fp_int',
+      userId: 'u_fp_test',
+      fingerprintType: 'media_sha256',
+      algorithm: 'sha256_container_digest',
+      algorithmVersion: '1.0.0',
+      fingerprintHash: validShaHex,
+      signatureCount: 1,
+      payload: { sha256: validShaHex },
+      provenance: 'mediaInspector.ts:sha256',
+      sourceStage: 'Media inspection',
+      createdAt: '2026-06-05T10:00:00.000Z',
+      updatedAt: '2026-06-05T10:00:00.000Z',
+    };
+    assert.strictEqual(verifyFingerprintPayloadIntegrity(validMediaFp).status, 'VERIFIED', '19.8a Valid media_sha256 passes integrity verification');
+    assert.strictEqual(verifyFingerprintPayloadIntegrity(origFpBase[0]).status, 'VERIFIED', '19.8b Valid visual_dhash_sequence passes integrity verification');
+    assert.strictEqual(verifyFingerprintPayloadIntegrity(origFpBase[1]).status, 'VERIFIED', '19.8c Valid audio_spectral_sequence passes integrity verification');
+
+    // Single-field mutation inside visual payload -> HASH_MISMATCH + blocks resolution
+    const tamperedVisFp: FingerprintRecord = {
+      ...origFpBase[0],
+      payload: (origFpBase[0].payload as StoredVisualSignature[]).map((s, idx) =>
+        idx === 2 ? { ...s, meanY: s.meanY + 1 } : s
+      ),
+    };
+    assert.strictEqual(verifyFingerprintPayloadIntegrity(tamperedVisFp).status, 'HASH_MISMATCH', '19.8d Single-field mutation in visual payload produces HASH_MISMATCH');
+
+    const compTampered = policyIntelligenceEngine.generateComparison(excisionBaseline, fpCleanRevReport, {
+      originalScanRecord: fpOrigScan,
+      revisedScanRecord: { status: 'COMPLETED', metadata: { ...dummyMeta, durationSeconds: 21, sha256: '6'.repeat(64) } },
+      originalFingerprints: [tamperedVisFp, origFpBase[1]],
+      revisedFingerprints: makeFpPair('rev_excision_tamper', excusedRevVis, excusedRevAud),
+    });
+    assert.strictEqual(compTampered.mediaIdentity?.fingerprintVerificationStatus, 'MISSING_OR_CORRUPTED', '19.8e Tampered baseline visual fingerprint fails closed in evaluateFingerprintPair');
+    assert.strictEqual(compTampered.resolvedIssues.length, 0, '19.8f Tampered fingerprint blocks issue resolution');
+
+    // Single-field mutation inside audio payload -> HASH_MISMATCH
+    const tamperedAudFp: FingerprintRecord = {
+      ...origFpBase[1],
+      payload: (origFpBase[1].payload as StoredAudioSignature[]).map((s, idx) =>
+        idx === 0 ? { ...s, spectralProfile: [s.spectralProfile[0] + 0.01, ...s.spectralProfile.slice(1)] } : s
+      ),
+    };
+    assert.strictEqual(verifyFingerprintPayloadIntegrity(tamperedAudFp).status, 'HASH_MISMATCH', '19.8g Single-field mutation in audio payload produces HASH_MISMATCH');
+
+    // Missing hash -> UNVERIFIED_MISSING_HASH
+    const missingHashFp: FingerprintRecord = { ...origFpBase[0], fingerprintHash: '' };
+    assert.strictEqual(verifyFingerprintPayloadIntegrity(missingHashFp).status, 'UNVERIFIED_MISSING_HASH', '19.8h Missing hash produces UNVERIFIED_MISSING_HASH');
+    const evalMissingHash = evaluateFingerprintPair([missingHashFp, origFpBase[1]], makeFpPair('rev_m', baseVisSeq, baseAudSeq));
+    assert.strictEqual(evalMissingHash.status, 'MISSING_OR_CORRUPTED', '19.8i Missing hash fails closed in matching');
+    assert.strictEqual(evalMissingHash.payloadIntegrityVerified, false, '19.8j payloadIntegrityVerified=false on missing hash');
+
+    // Malformed / unhashed legacy hash -> HASH_MISMATCH (never trusted as verified)
+    const malformedHashFp: FingerprintRecord = { ...origFpBase[0], fingerprintHash: 'legacy_vis_unhashed' };
+    assert.strictEqual(verifyFingerprintPayloadIntegrity(malformedHashFp).status, 'HASH_MISMATCH', '19.8k Malformed non-SHA256 hash produces HASH_MISMATCH');
+
+    // Unsupported version -> UNSUPPORTED_VERSION + INCOMPATIBLE_VERSION
+    const unsupportedVerFp: FingerprintRecord = {
+      ...origFpBase[0],
+      algorithmVersion: '99.0.0',
+      fingerprintHash: computeSha256Hex({
+        type: 'visual_dhash_sequence',
+        algorithm: origFpBase[0].algorithm,
+        algorithmVersion: '99.0.0',
+        signatures: origFpBase[0].payload,
+      }),
+    };
+    assert.strictEqual(verifyFingerprintPayloadIntegrity(unsupportedVerFp).status, 'UNSUPPORTED_VERSION', '19.8l Unsupported version produces UNSUPPORTED_VERSION');
+
+    // Null / corrupted payload / wrong count / extra injected property -> INVALID_PAYLOAD or HASH_MISMATCH
+    assert.strictEqual(verifyFingerprintPayloadIntegrity({ ...origFpBase[0], payload: undefined }).status, 'INVALID_PAYLOAD', '19.8m Missing/null visual payload produces INVALID_PAYLOAD');
+    assert.strictEqual(verifyFingerprintPayloadIntegrity({ ...validMediaFp, payload: undefined }).status, 'INVALID_PAYLOAD', '19.8n Missing media_sha256 payload produces INVALID_PAYLOAD');
+    assert.strictEqual(
+      verifyFingerprintPayloadIntegrity({ ...origFpBase[0], signatureCount: origFpBase[0].signatureCount + 1 }).status,
+      'INVALID_PAYLOAD',
+      '19.8o Mismatched signatureCount produces INVALID_PAYLOAD'
+    );
+    assert.strictEqual(
+      verifyFingerprintPayloadIntegrity({
+        ...origFpBase[0],
+        payload: (origFpBase[0].payload as any[]).map((s, i) => (i === 0 ? { ...s, extraKey: 1 } : s)),
+      }).status,
+      'INVALID_PAYLOAD',
+      '19.8p Unexpected key in signature payload fails schema validation cleanly'
+    );
+
+    // Deterministic SQLite canonical round-trip & direct SQL tamper test (isolated temp DB)
+    const fpTempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vr_fp_integrity_'));
+    const fpDbPath = path.join(fpTempDir, 'fp_integrity_test.db');
+    const prevTestRun = process.env.VIDEORISK_TEST_RUN;
+    process.env.VIDEORISK_TEST_RUN = 'true';
+    const fpRepo = new SqliteStorageRepository(fpDbPath, { ...process.env, VIDEORISK_TEST_RUN: 'true', TEST_DATABASE_PATH: fpDbPath });
+    try {
+      const fpUser = await fpRepo.users.createUser(`fp_int_${Date.now()}@test.com`, 'h', 's', 10, 'creator');
+      await fpRepo.scans.createScan({
+        id: 'scan_fp_sqlite_1',
+        userId: fpUser.id,
+        videoTitle: 'FP Integrity SQLite',
+        videoFilename: 'fp.mp4',
+        videoPath: '/tmp/fp.mp4',
+        scanMode: 'standard',
+        status: 'COMPLETED',
+        currentStage: 'Risk report',
+        completedStages: ['Upload'],
+        creditsUsed: 0,
+        createdAt: new Date().toISOString(),
+      });
+      await fpRepo.fingerprints.saveFingerprints(
+        'scan_fp_sqlite_1',
+        [
+          {
+            scanId: 'scan_fp_sqlite_1',
+            userId: fpUser.id,
+            fingerprintType: 'visual_dhash_sequence',
+            algorithm: 'perceptual_hash_comparator',
+            algorithmVersion: '1.0.0',
+            fingerprintHash: computeCanonicalFingerprintHash({
+              fingerprintType: 'visual_dhash_sequence',
+              algorithm: 'perceptual_hash_comparator',
+              algorithmVersion: '1.0.0',
+              payload: baseVisSeq,
+            })!,
+            signatureCount: baseVisSeq.length,
+            payload: baseVisSeq,
+            provenance: 'test',
+            sourceStage: 'Scene analysis',
+          },
+          {
+            scanId: 'scan_fp_sqlite_1',
+            userId: fpUser.id,
+            fingerprintType: 'audio_spectral_sequence',
+            algorithm: 'subband_spectral_audio_fingerprint',
+            algorithmVersion: '1.0.0',
+            fingerprintHash: computeCanonicalFingerprintHash({
+              fingerprintType: 'audio_spectral_sequence',
+              algorithm: 'subband_spectral_audio_fingerprint',
+              algorithmVersion: '1.0.0',
+              payload: baseAudSeq,
+            })!,
+            signatureCount: baseAudSeq.length,
+            payload: baseAudSeq,
+            provenance: 'test',
+            sourceStage: 'Audio & transcript',
+          },
+        ],
+        { systemBypass: true }
+      );
+      const roundTripped = await fpRepo.fingerprints.getFingerprintsByScan('scan_fp_sqlite_1', fpUser.id);
+      assert.strictEqual(roundTripped.length, 2, '19.8q SQLite round-trip returns both fingerprints');
+      assert(roundTripped.every((r) => r.integrityVerified === true && r.integrityStatus === 'VERIFIED'), '19.8r SQLite round-trip verifies canonical fingerprint hashes');
+
+      // Simulate silent DB payload tampering
+      const mutatedPayload = JSON.stringify(baseVisSeq.map((v, i) => (i === 0 ? { ...v, meanR: v.meanR + 2 } : v)));
+      fpRepo.db.prepare("UPDATE video_fingerprints SET payload_json = ? WHERE scan_id = ? AND fingerprint_type = 'visual_dhash_sequence'").run(mutatedPayload, 'scan_fp_sqlite_1');
+      const tamperedRead = await fpRepo.fingerprints.getFingerprintsByScan('scan_fp_sqlite_1', fpUser.id);
+      const visRead = tamperedRead.find((r) => r.fingerprintType === 'visual_dhash_sequence')!;
+      assert.strictEqual(visRead.integrityVerified, false, '19.8s Direct SQL payload mutation flips integrityVerified=false');
+      assert.strictEqual(visRead.integrityStatus, 'HASH_MISMATCH', '19.8t Direct SQL payload mutation reports HASH_MISMATCH');
+
+      const postDbTamperEval = evaluateFingerprintPair(tamperedRead, roundTripped);
+      assert.strictEqual(postDbTamperEval.status, 'MISSING_OR_CORRUPTED', '19.8u SQL-tampered fingerprint is rejected by matcher');
+    } finally {
+      await fpRepo.close();
+      fs.rmSync(fpTempDir, { recursive: true, force: true });
+      if (prevTestRun === undefined) delete process.env.VIDEORISK_TEST_RUN;
+      else process.env.VIDEORISK_TEST_RUN = prevTestRun;
+    }
+
+    // 19.9 Phase 4: Matching Edge-Case Hardening Regression Tests
+    // 19.9a Partial Defect Removal (retains >=35% and >=2 core frames inside [12..20]) -> refuses Resolved
+    const denseOrigVis: StoredVisualSignature[] = Array.from({ length: 16 }, (_, sec) => makeVisualSig(sec * 2, sec + 10));
+    const denseOrigAud: StoredAudioSignature[] = Array.from({ length: 16 }, (_, sec) => makeAudioSig(sec * 2, sec + 10));
+    const denseDefectBaseline: RiskReport = {
+      ...fpBaselineReport,
+      topIssues: [{ ...fpBaselineReport.topIssues[0], where: '00:12–00:20', timestampSeconds: 12 }],
+    };
+    // Keep 3 of 5 core frames in [12..20] (12, 14, 16) and replace 18, 20 with new content
+    const partialEditVis = denseOrigVis.map((v) =>
+      v.timestamp === 18 || v.timestamp === 20
+        ? { ...v, hGrad: '00112233445566', vGrad: '66554433221100', meanR: 240, meanG: 15, meanB: 15 }
+        : v
+    );
+    const compPartialEdge = policyIntelligenceEngine.generateComparison(denseDefectBaseline, fpCleanRevReport, {
+      originalScanRecord: { status: 'COMPLETED', metadata: { ...dummyMeta, durationSeconds: 32, sha256: '7'.repeat(64) } },
+      revisedScanRecord: { status: 'COMPLETED', metadata: { ...dummyMeta, durationSeconds: 32, sha256: '8'.repeat(64) } },
+      originalFingerprints: makeFpPair('orig_dense', denseOrigVis, denseOrigAud),
+      revisedFingerprints: makeFpPair('rev_partial_edge', partialEditVis, denseOrigAud),
+    });
+    assert.strictEqual(compPartialEdge.resolvedIssues.length, 0, '19.9a Partial defect removal refuses Resolved');
+
+    // 19.9b Flat/Black Fade Frame Inflation & All-Flat + Silent Fail-Closed
+    const blackFade = (t: number): StoredVisualSignature => ({
+      timestamp: t,
+      hGrad: '00000000000000',
+      vGrad: '00000000000000',
+      meanY: 2,
+      stdDevY: 0.4,
+      meanR: 2,
+      meanG: 2,
+      meanB: 2,
+    });
+    const flatFadeOrigVis = [blackFade(0), blackFade(2), makeVisualSig(4, 1), makeVisualSig(6, 2), makeVisualSig(8, 3)];
+    const flatFadeRevVis = [
+      blackFade(0),
+      blackFade(2),
+      { ...makeVisualSig(4, 1), hGrad: 'ffffffffffffff', vGrad: '00000000000000', meanR: 250, meanG: 5, meanB: 5 },
+      { ...makeVisualSig(6, 2), hGrad: 'ffffffffffffff', vGrad: '00000000000000', meanR: 250, meanG: 5, meanB: 5 },
+      { ...makeVisualSig(8, 3), hGrad: 'ffffffffffffff', vGrad: '00000000000000', meanR: 250, meanG: 5, meanB: 5 },
+    ];
+    const evalFlatInflation = evaluateFingerprintPair(
+      makeFpPair('flat_o', flatFadeOrigVis, denseOrigAud.slice(0, 5)),
+      makeFpPair('flat_r', flatFadeRevVis, unrelatedVis.slice(0, 5).map((_, idx) => ({ sec: idx * 2, duration: 2, rms: 600, zcr: 0.25, spectralProfile: Array.from({ length: 16 }, (__, k) => (k === 0 ? 5 : 0.05)) })))
+    );
+    assert(
+      evalFlatInflation.status === 'UNRELATED_MEDIA' && (evalFlatInflation.visualMatchedRatio ?? 0) <= 0.15,
+      `19.9b Flat black fade frames do not inflate unrelated upload (status=${evalFlatInflation.status}, vis=${evalFlatInflation.visualMatchedRatio})`
+    );
+    const silentAud = [0, 2, 4].map((sec) => ({ sec, duration: 2, rms: 10, zcr: 0.01, spectralProfile: Array(16).fill(0) }));
+    const evalAllFlatSilent = evaluateFingerprintPair(
+      makeFpPair('allflat_o', [0, 2, 4].map(blackFade), silentAud),
+      makeFpPair('allflat_r', [0, 2, 4].map(blackFade), silentAud)
+    );
+    assert.strictEqual(evalAllFlatSilent.status, 'MISSING_OR_CORRUPTED', '19.9c All-flat + silent upload fails closed as MISSING_OR_CORRUPTED');
+
+    // 19.9d Short-Clip Math.min Coverage Guard (20 baseline frames vs 4 matching frames = 20% coverage -> NOT REENCODED_IDENTICAL)
+    const longVis20 = Array.from({ length: 20 }, (_, i) => makeVisualSig(i * 2, i + 20));
+    const longAud20 = Array.from({ length: 20 }, (_, i) => makeAudioSig(i * 2, i + 20));
+    const shortSnippetVis4 = longVis20.slice(0, 4);
+    const shortSnippetAud4 = longAud20.slice(0, 4);
+    const evalShortSnippet = evaluateFingerprintPair(
+      makeFpPair('long_o', longVis20, longAud20),
+      makeFpPair('short_r', shortSnippetVis4, shortSnippetAud4)
+    );
+    assert.notStrictEqual(
+      evalShortSnippet.status,
+      'REENCODED_IDENTICAL',
+      `19.9d Short-clip snippet with 20% timeline coverage cannot be classified REENCODED_IDENTICAL (got ${evalShortSnippet.status})`
+    );
+
+    // 19.9e Insufficient Sample Coverage (<2 visual frames and <2 active audio chunks) -> fails closed
+    const evalSingleFrame = evaluateFingerprintPair(
+      makeFpPair('one_o', [makeVisualSig(0, 1)], [silentAud[0], silentAud[1]]),
+      makeFpPair('one_r', [makeVisualSig(0, 1)], [silentAud[0], silentAud[1]])
+    );
+    assert.strictEqual(evalSingleFrame.status, 'MISSING_OR_CORRUPTED', '19.9e Single-frame + silent audio fails closed due to insufficient coverage');
+
+    // 19.9f Audio Branch Surrounding Context Mismatch -> refuses Resolved
+    const mockFpForAudioContext = evaluateFingerprintPair(
+      makeFpPair('aud_ctx_o', denseOrigVis.slice(0, 8), denseOrigAud.slice(0, 8)),
+      makeFpPair('aud_ctx_r', denseOrigVis.slice(0, 8), denseOrigAud.slice(0, 8))
+    );
+    const audioContextMismatchAssess = assessIssueResolutionWithFingerprints({
+      fpResult: {
+        ...mockFpForAudioContext,
+        status: 'VERIFIED_EDIT_ALIGNED',
+        visualMatchedRatio: 0.3,
+        audioMatchedRatio: 0.25,
+        revAudioSigs: denseOrigAud.slice(0, 8).map((a) => ({
+          ...a,
+          spectralProfile: Array.from({ length: 16 }, (_, k) => (k === 15 ? 4.5 : 0.02)),
+        })),
+      },
+      findingModality: 'audio',
+      findingStart: 6,
+      findingEnd: 10,
+      origDuration: 16,
+      revDuration: 16,
+    });
+    assert.strictEqual(audioContextMismatchAssess.verifiable, false, '19.9f Audio branch refuses resolution when surrounding audio and visual context mismatch');
+
+    // 19.9g Speed-Warped / Split-Edited Residual Defect Cluster -> refuses Resolved
+    const warpOrigVis: StoredVisualSignature[] = [
+      makeVisualSig(0, 1),
+      makeVisualSig(2, 2),
+      makeVisualSig(4, 3),
+      makeVisualSig(10, 10),
+      makeVisualSig(12, 11),
+      makeVisualSig(14, 12),
+      makeVisualSig(16, 13),
+      makeVisualSig(22, 20),
+      makeVisualSig(24, 21),
+    ];
+    // Prefix [0..4] stays at [0..4], suffix [22..24] moves after partial compression, defect cluster [10..16] compressed to [26, 28, 30, 32] (shifted outside window!)
+    const warpRevVis: StoredVisualSignature[] = [
+      makeVisualSig(0, 1),
+      makeVisualSig(2, 2),
+      makeVisualSig(4, 3),
+      { ...makeVisualSig(10, 90), hGrad: 'abcdef01234567', vGrad: '76543210fedcba', meanR: 120, meanG: 120, meanB: 10 },
+      { ...makeVisualSig(12, 91), hGrad: '123456789abcde', vGrad: 'edcba987654321', meanR: 110, meanG: 130, meanB: 10 },
+      makeVisualSig(22, 20),
+      makeVisualSig(24, 21),
+      makeVisualSig(27, 10),
+      makeVisualSig(29, 11),
+      makeVisualSig(31, 12),
+      makeVisualSig(33, 13),
+    ];
+    const warpBaselineReport: RiskReport = {
+      ...fpBaselineReport,
+      topIssues: [{ ...fpBaselineReport.topIssues[0], where: '00:10–00:16', timestampSeconds: 10 }],
+    };
+    const compWarpedCluster = policyIntelligenceEngine.generateComparison(warpBaselineReport, fpCleanRevReport, {
+      originalScanRecord: { status: 'COMPLETED', metadata: { ...dummyMeta, durationSeconds: 26, sha256: '9'.repeat(64) } },
+      revisedScanRecord: { status: 'COMPLETED', metadata: { ...dummyMeta, durationSeconds: 34, sha256: 'a'.repeat(64) } },
+      originalFingerprints: makeFpPair('warp_o', warpOrigVis, denseOrigAud.slice(0, 9)),
+      revisedFingerprints: makeFpPair('warp_r', warpRevVis, denseOrigAud.slice(0, 11)),
+    });
+    assert.strictEqual(compWarpedCluster.resolvedIssues.length, 0, '19.9g Shifted/split-edited defect cluster is detected and blocks false resolution');
+
+    // 19.10 Phase 5: Evidence Integrity V2 Coverage + V1 Backward Compatibility
+    const evTempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vr_ev_v2_'));
+    const evDbPath = path.join(evTempDir, 'ev_v2_test.db');
+    const prevTestRunEv = process.env.VIDEORISK_TEST_RUN;
+    process.env.VIDEORISK_TEST_RUN = 'true';
+    const evRepo = new SqliteStorageRepository(evDbPath, {
+      ...process.env,
+      VIDEORISK_TEST_RUN: 'true',
+      TEST_DATABASE_PATH: evDbPath,
+    });
+    try {
+      assert.strictEqual(EVIDENCE_INTEGRITY_HASH_VERSION, 2, '19.10a Default evidence integrity hash version is 2');
+      const evUser = await evRepo.users.createUser(`ev_v2_${Date.now()}@test.com`, 'h', 's', 10, 'creator');
+      await evRepo.scans.createScan({
+        id: 'scan_ev_v2_1',
+        userId: evUser.id,
+        videoTitle: 'EV V2 SQLite',
+        videoFilename: 'ev2.mp4',
+        videoPath: '/tmp/ev2.mp4',
+        scanMode: 'standard',
+        status: 'COMPLETED',
+        currentStage: 'Risk report',
+        completedStages: ['Upload'],
+        creditsUsed: 0,
+        createdAt: new Date().toISOString(),
+      });
+
+      const v2Item: EvidenceItem = {
+        id: 'ev_v2_item_1',
+        scanId: 'scan_ev_v2_1',
+        domain: 'video_audio',
+        timestampStart: 5,
+        timestampEnd: 11,
+        timestampLabel: '00:05–00:11',
+        assetLocation: '/uploads/ev2.mp4',
+        frameThumbnailUrl: '/uploads/frames/scan_ev_v2_1/frame_05.png',
+        type: 'repeated_visual_footage',
+        category: 'reused_content',
+        severity: 'warning',
+        confidence: 0.88,
+        confidenceLevel: 'HIGH',
+        uncertaintyReason: 'NONE',
+        evidenceStatus: 'VERIFIED',
+        provenance: 'videoProcessor.ts:perceptual_hash_comparator',
+        source: 'video_analyzer',
+        label: 'Repeated segment',
+        details: 'Repeated visual segment detected between 00:05 and 00:11.',
+        contextualInterpretation: 'Verify transformative commentary overlays.',
+        limitations: 'Standard sampling interval 1s.',
+        recommendedAction: 'Replace repeated segment with original b-roll.',
+      };
+
+      await evRepo.evidence.saveEvidence('scan_ev_v2_1', [v2Item], { systemBypass: true });
+      const cleanV2Rows = await evRepo.evidence.getEvidenceForUser('scan_ev_v2_1', evUser.id);
+      assert.strictEqual(cleanV2Rows.length, 1, '19.10b SQLite persists V2 evidence row');
+      assert.strictEqual(cleanV2Rows[0].integrityVerified, true, '19.10c V2 evidence passes integrity verification');
+      assert.strictEqual(cleanV2Rows[0].integrityHashVersion, 2, '19.10d Persisted V2 evidence reports version 2');
+
+      // Test V1 backward compatibility (null metadata version and explicit integrityHashVersion = 1)
+      const v1LegacyItem: EvidenceItem = {
+        ...v2Item,
+        id: 'ev_v1_legacy_item',
+      };
+      const v1LegacyRecord = {
+        ...v1LegacyItem,
+        stage: deriveEvidenceStage(v1LegacyItem),
+        integritySha256: computeEvidenceIntegritySha256V1(v1LegacyItem),
+        integrityHashVersion: null,
+        metadataJson: undefined,
+      };
+      const v1NullEval = evaluateEvidenceIntegrity(v1LegacyRecord, { expectedScanId: 'scan_ev_v2_1' });
+      assert(v1NullEval.integrityVerified === true && v1NullEval.integrityHashVersion === 1, '19.10e Legacy V1 evidence with null metadata version verifies cleanly');
+
+      const v1ExplicitEval = evaluateEvidenceIntegrity({
+        ...v1LegacyRecord,
+        metadataJson: buildCanonicalEvidenceMetadataJson(v2Item, 1),
+      });
+      assert(v1ExplicitEval.integrityVerified === true && v1ExplicitEval.integrityHashVersion === 1, '19.10f Legacy V1 evidence with integrityHashVersion=1 verifies cleanly');
+
+      const unsupportedVerEval = evaluateEvidenceIntegrity({
+        ...cleanV2Rows[0],
+        metadataJson: { ...(cleanV2Rows[0].metadataJson || {}), integrityHashVersion: 3 },
+      });
+      assert(unsupportedVerEval.integrityVerified === false && unsupportedVerEval.integrityStatus === 'TAMPERED_OR_HASH_MISMATCH', '19.10g Unsupported integrityHashVersion=3 fails closed');
+
+      // Test tampering each V2-protected field in SQLite triggers TAMPERED_OR_HASH_MISMATCH
+      const origRow = evRepo.db
+        .prepare('SELECT stage, data_json, metadata_json, integrity_sha256 FROM evidence WHERE id = ?')
+        .get('ev_v2_item_1') as { stage: string; data_json: string; metadata_json: string; integrity_sha256: string };
+      const origData = JSON.parse(origRow.data_json);
+      const origMeta = JSON.parse(origRow.metadata_json);
+
+      const v2TamperMutations: Array<{ label: string; col: 'data_json' | 'stage' | 'metadata_json'; val: string }> = [
+        { label: 'assetLocation', col: 'data_json', val: JSON.stringify({ ...origData, assetLocation: '/uploads/other.mp4' }) },
+        { label: 'frameThumbnailUrl', col: 'data_json', val: JSON.stringify({ ...origData, frameThumbnailUrl: '/uploads/frames/spoof.png' }) },
+        { label: 'limitations', col: 'data_json', val: JSON.stringify({ ...origData, limitations: 'TAMPERED LIMITATIONS' }) },
+        { label: 'contextualInterpretation', col: 'data_json', val: JSON.stringify({ ...origData, contextualInterpretation: 'TAMPERED CONTEXT' }) },
+        { label: 'recommendedAction', col: 'data_json', val: JSON.stringify({ ...origData, recommendedAction: 'TAMPERED ACTION' }) },
+        { label: 'stage', col: 'stage', val: 'Audio & transcript' },
+        { label: 'metadataJson', col: 'metadata_json', val: JSON.stringify({ ...origMeta, severity: 'high' }) },
+        { label: 'downgradeVersion1', col: 'metadata_json', val: JSON.stringify({ ...origMeta, integrityHashVersion: 1 }) },
+      ];
+
+      for (const mut of v2TamperMutations) {
+        evRepo.db.prepare(`UPDATE evidence SET ${mut.col} = ? WHERE id = ?`).run(mut.val, 'ev_v2_item_1');
+        const readAfterMut = (await evRepo.evidence.getEvidenceForUser('scan_ev_v2_1', evUser.id))[0];
+        assert(
+          readAfterMut.integrityVerified === false && readAfterMut.integrityStatus === 'TAMPERED_OR_HASH_MISMATCH',
+          `19.10h V2 detects tampering of ${mut.label} (status=${readAfterMut.integrityStatus})`
+        );
+        // Restore baseline row before next mutation assertion
+        evRepo.db
+          .prepare('UPDATE evidence SET stage = ?, data_json = ?, metadata_json = ?, integrity_sha256 = ? WHERE id = ?')
+          .run(origRow.stage, origRow.data_json, origRow.metadata_json, origRow.integrity_sha256, 'ev_v2_item_1');
+      }
+      // Also test explicit V2 direct hash helper sanity
+      assert.strictEqual(
+        computeEvidenceIntegritySha256V2(v2Item, { stage: origRow.stage, metadataJson: origMeta }),
+        origRow.integrity_sha256,
+        '19.10i computeEvidenceIntegritySha256V2 matches persisted SQLite V2 hash'
+      );
+    } finally {
+      await evRepo.close();
+      fs.rmSync(evTempDir, { recursive: true, force: true });
+      if (prevTestRunEv === undefined) delete process.env.VIDEORISK_TEST_RUN;
+      else process.env.VIDEORISK_TEST_RUN = prevTestRunEv;
+    }
+
+    console.log('  ✅ PASS: Case 19: Thumbnail OCR domain honesty, fingerprint edge cases & Evidence Integrity V1/V2 verified');
 
     console.log('\n======================================================');
     console.log('✅ ALL EVIDENCE INTEGRITY & REGRESSION TESTS PASSED');

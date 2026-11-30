@@ -48,9 +48,12 @@ import {
 import { isVerifiedOwnerUser } from '../services/ownerAuth';
 import {
   EVIDENCE_INTEGRITY_HASH_VERSION,
+  buildCanonicalEvidenceMetadataJson,
   computeEvidenceIntegritySha256,
+  computeEvidenceIntegritySha256V2,
   deriveEvidenceStage,
-  evaluateEvidenceIntegrity
+  evaluateEvidenceIntegrity,
+  verifyFingerprintPayloadIntegrity
 } from '../services/intelligenceRepositoryService';
 
 export interface RateLimitStatus {
@@ -289,7 +292,7 @@ export class InMemoryStorageRepository implements IStorageRepository {
     jobQueue: Record<string, JobQueueRecord>;
     reports: Record<string, RiskReport>;
     evidence: Record<string, EvidenceItem[]>;
-    evidenceMeta: Record<string, { userId: string; stage: string; integritySha256: string | null; integrityHashVersion?: number | null; createdAt: string; updatedAt: string }>;
+    evidenceMeta: Record<string, { userId: string; stage: string; integritySha256: string | null; integrityHashVersion?: number | null; metadataJson?: Record<string, unknown>; createdAt: string; updatedAt: string }>;
     fingerprints: Record<string, FingerprintRecord>;
     detectionHistory: DetectionHistoryEvent[];
     comparisons: Record<string, ReScanComparison>;
@@ -1102,6 +1105,7 @@ export class InMemoryStorageRepository implements IStorageRepository {
       stage: meta?.stage || deriveEvidenceStage(item),
       integritySha256: storedHash,
       integrityHashVersion: meta?.integrityHashVersion ?? (storedHash ? EVIDENCE_INTEGRITY_HASH_VERSION : null),
+      metadataJson: meta?.metadataJson,
       createdAt: meta?.createdAt || fallbackCreatedAt,
       updatedAt: meta?.updatedAt || fallbackCreatedAt,
     };
@@ -1135,12 +1139,22 @@ export class InMemoryStorageRepository implements IStorageRepository {
             throw new Error(`Tenant/scan boundary violation: evidence item ${item.id} scanId ${item.scanId} does not match ${scanId}`);
           }
           const normalized = { ...item, scanId };
+          const stage = deriveEvidenceStage(normalized);
+          const metadataJson = buildCanonicalEvidenceMetadataJson(
+            normalized,
+            EVIDENCE_INTEGRITY_HASH_VERSION
+          );
+          const integritySha256 = computeEvidenceIntegritySha256V2(normalized, {
+            stage,
+            metadataJson,
+          });
           normalizedItems.push(normalized);
           state.evidenceMeta[normalized.id] = {
             userId: scan.userId,
-            stage: deriveEvidenceStage(normalized),
-            integritySha256: computeEvidenceIntegritySha256(normalized),
+            stage,
+            integritySha256,
             integrityHashVersion: EVIDENCE_INTEGRITY_HASH_VERSION,
+            metadataJson,
             createdAt: state.evidenceMeta[normalized.id]?.createdAt || now,
             updatedAt: now,
           };
@@ -1196,6 +1210,20 @@ export class InMemoryStorageRepository implements IStorageRepository {
     }
   };
 
+  private buildVerifiedInMemoryFingerprintRecord(fp: FingerprintRecord): FingerprintRecord {
+    const cloned: FingerprintRecord = {
+      ...fp,
+      payload: fp.payload !== undefined ? JSON.parse(JSON.stringify(fp.payload)) : undefined,
+    };
+    const integrity = verifyFingerprintPayloadIntegrity(cloned);
+    return {
+      ...cloned,
+      integrityStatus: integrity.status,
+      integrityVerified: integrity.verified,
+      ...(integrity.reason ? { integrityReason: integrity.reason } : {}),
+    };
+  }
+
   public fingerprints: IFingerprintRepository = {
     saveFingerprints: async (
       scanId: string,
@@ -1241,14 +1269,14 @@ export class InMemoryStorageRepository implements IStorageRepository {
             algorithmVersion: input.algorithmVersion,
             fingerprintHash: input.fingerprintHash.trim(),
             signatureCount: Math.max(0, Math.trunc(input.signatureCount)),
-            payload: input.payload,
+            payload: input.payload !== undefined ? JSON.parse(JSON.stringify(input.payload)) : undefined,
             provenance: input.provenance,
             sourceStage: input.sourceStage,
             createdAt: existing?.createdAt || now,
             updatedAt: now,
           };
           state.fingerprints[id] = record;
-          saved.push(record);
+          saved.push(this.buildVerifiedInMemoryFingerprintRecord(record));
         }
         return saved;
       });
@@ -1259,7 +1287,8 @@ export class InMemoryStorageRepository implements IStorageRepository {
       if (!scan || scan.userId !== userId) return [];
       return Object.values(this.state.fingerprints || {})
         .filter((fp) => fp.scanId === scanId && fp.userId === userId)
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        .map((fp) => this.buildVerifiedInMemoryFingerprintRecord(fp));
     },
     queryFingerprints: async (userId: string, options: FingerprintQueryOptions = {}): Promise<FingerprintRecord[]> => {
       if (!userId || !userId.trim()) return [];
@@ -1274,7 +1303,8 @@ export class InMemoryStorageRepository implements IStorageRepository {
           if (options.fingerprintHash && fp.fingerprintHash !== options.fingerprintHash) return false;
           return true;
         })
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .map((fp) => this.buildVerifiedInMemoryFingerprintRecord(fp));
       return matched.slice(offset, offset + limit);
     },
     deleteFingerprintsByScan: async (scanId: string, userId: string): Promise<number> => {

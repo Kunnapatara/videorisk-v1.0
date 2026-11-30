@@ -1270,6 +1270,106 @@ export async function runPhase2AIntelligenceFoundationTests() {
         String(scanEvJson[0].details).includes('/uploads/proxy_ok.mp4'),
         'API sanitization preserves safe relative /uploads URLs'
       );
+
+      // Phase 6: Complete API Path Redaction Audit across scan, report, comparison, fingerprint, history, and channel routes
+      const sensitiveScanReport = makeRichTestReport({ scanId: apiScan.id, includeIssue: true });
+      sensitiveScanReport.riskSummary = 'Checked /app/applet/uploads/api.mp4 and /var/tmp/worker/out.log cleanly.';
+      sensitiveScanReport.detectors = {
+        ...sensitiveScanReport.detectors,
+        video_ocr: {
+          detectorName: 'full_video_ocr_adapter',
+          version: '1.0.0',
+          status: 'ANALYSIS_UNAVAILABLE',
+          executionDurationMs: 12,
+          failureReason: 'Failed opening /tmp/ocr_frames/scan_x/frame_01.png',
+          provenance: {
+            detectorName: 'full_video_ocr_adapter',
+            sourceFile: '/home/runner/workspace/src/server/pipeline/videoProcessor.ts',
+          },
+        },
+      };
+      await activeStorage.scans.saveReport(apiScan.id, sensitiveScanReport, { systemBypass: true });
+      await activeStorage.scans.updateScan(
+        apiScan.id,
+        {
+          proxyPath: '/app/applet/uploads/proxies/proxy_api.mp4',
+          thumbnailPath: '/Users/dev/secret/thumb.jpg',
+          error: 'Transient warning at /var/folders/tmp/work.mov',
+        },
+        { systemBypass: true }
+      );
+      await activeStorage.scans.saveComparison(
+        {
+          originalScanId: apiScan.id,
+          revisedScanId: apiScan.id,
+          originalRisk: 'NEEDS_REVIEW',
+          revisedRisk: 'NEEDS_REVIEW',
+          originalSignalsCount: 1,
+          revisedSignalsCount: 1,
+          signalsDelta: 0,
+          resolvedIssues: [],
+          remainingIssues: ['Issue reading /app/applet/uploads/api.mp4'],
+          newIssues: [],
+          notVerifiedIssues: ['Skipped check on C:\\Users\\admin\\video.mp4'],
+          improvements: [],
+          comparisonSummary: 'Compared /tmp/baseline.mp4 against /tmp/revised.mp4',
+          originalRatios: { originalContribution: 50, reusedContent: 20 },
+          revisedRatios: { originalContribution: 50, reusedContent: 20 },
+        },
+        { systemBypass: true }
+      );
+      await activeStorage.channelProfiles.saveProfile(ownerUser.id, {
+        channelTopic: 'Tech',
+        contentType: 'commentary',
+        productionWorkflow: 'Edited in /Users/creator/Desktop/project',
+        thirdPartyFootageUsage: 'fair_use_commentary',
+        originalVoiceNarration: 'always',
+        aiAssistedContent: false,
+        typicalSources: '/home/creator/assets',
+      });
+
+      const assertNoHostPaths = (payload: unknown, endpointLabel: string) => {
+        const serialized = JSON.stringify(payload);
+        for (const forbidden of [
+          '/app/applet',
+          '/tmp/',
+          '/var/',
+          '/Users/',
+          '/home/',
+          'C:\\Users',
+        ]) {
+          assert(
+            !serialized.includes(forbidden),
+            `${endpointLabel} must redact sensitive path fragment "${forbidden}" (got ${serialized.slice(0, 300)})`
+          );
+        }
+      };
+
+      const endpointsToCheck = [
+        '/api/scans',
+        `/api/scans/${apiScan.id}`,
+        `/api/scans/${apiScan.id}/report`,
+        `/api/scans/${apiScan.id}/comparison`,
+        `/api/scans/${apiScan.id}/fingerprints`,
+        `/api/scans/${apiScan.id}/detection-history`,
+        '/api/detection-history',
+        '/api/channel/profile',
+        '/api/channel/patterns',
+        '/api/channel/intelligence',
+      ];
+      for (const ep of endpointsToCheck) {
+        const resp = await fetch(`${baseUrl}${ep}`, {
+          headers: { Authorization: `Bearer ${ownerToken}` },
+        });
+        assert(resp.status === 200, `GET ${ep} returns 200 (got ${resp.status})`);
+        const json = await resp.json();
+        assertNoHostPaths(json, `GET ${ep}`);
+      }
+
+      // Verify API sanitization never mutated underlying stored database records
+      const persistedScanAfterHttp = await activeStorage.scans.getScan(apiScan.id);
+      assert.strictEqual(persistedScanAfterHttp?.videoPath, '/tmp/api.mp4', 'API sanitization preserves underlying DB scan.videoPath unmutated');
+      assert.strictEqual(persistedScanAfterHttp?.proxyPath, '/app/applet/uploads/proxies/proxy_api.mp4', 'API sanitization preserves underlying DB scan.proxyPath unmutated');
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await activeStorage.scans.deleteScan(apiScan.id);
@@ -1338,8 +1438,8 @@ export async function runPhase2AIntelligenceFoundationTests() {
     const cleanQuery = await p2bRepo.evidence.queryEvidence(p2bUser.id, { scanId: p2bScan.id });
     assert(
       cleanGet.length === 2 &&
-        cleanGet.every((r: any) => r.integrityVerified === true && r.integrityStatus === 'VERIFIED' && r.integrityHashVersion === 1),
-      'SQLite getEvidence returns integrityVerified=true for untampered records'
+        cleanGet.every((r: any) => r.integrityVerified === true && r.integrityStatus === 'VERIFIED' && r.integrityHashVersion === 2),
+      'SQLite getEvidence returns integrityVerified=true for untampered V2 records'
     );
     assert(
       cleanUserGet.every((r: any) => r.integrityVerified === true && r.integrityStatus === 'VERIFIED'),
