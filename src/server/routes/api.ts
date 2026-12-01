@@ -2423,7 +2423,7 @@ apiRouter.post(
 
     res.json({
       fileId,
-      filePath,
+      mediaUrl: `/uploads/${fileId}`,
       filename: req.file.originalname,
       metadata,
       estimatedCredits: {
@@ -2477,7 +2477,7 @@ apiRouter.post('/uploads/thumbnail', requireAuthMiddleware, uploadThumbnailMiddl
 
     res.json({
       fileId,
-      filePath,
+      mediaUrl: `/uploads/${fileId}`,
       filename: req.file.originalname,
       thumbnailMetadata
     });
@@ -2715,11 +2715,13 @@ apiRouter.post('/scans', async (req: Request, res: Response) => {
     if (!user) return;
 
     const {
+      videoFileId,
       videoPath,
       videoFilename,
       videoTitle,
       videoDescription,
       videoTags,
+      thumbnailFileId,
       thumbnailPath,
       thumbnailFilename,
       scanMode = 'standard',
@@ -2738,30 +2740,20 @@ apiRouter.post('/scans', async (req: Request, res: Response) => {
       return res.status(403).json({ error: 'Access denied: Invalid user attribution.' });
     }
 
-    if (!videoPath || typeof videoPath !== 'string' || !videoPath.trim()) {
-      return res.status(400).json({ error: 'Valid video file path is required.' });
+    const hasVideoFileId = videoFileId !== undefined && videoFileId !== null && String(videoFileId).trim() !== '';
+    const hasVideoPath = videoPath !== undefined && videoPath !== null && String(videoPath).trim() !== '';
+
+    if (!hasVideoFileId && !hasVideoPath) {
+      return res.status(400).json({ error: 'Valid video file path or identifier is required.' });
     }
 
-    // Security: Strict Safe Upload Path Traversal & Symlink Check (before any file/media inspection)
-    const videoPathValidation = validateSafeStoragePath(videoPath, { mustExist: true });
-    if (!videoPathValidation.isSafe) {
-      return res.status(403).json({ error: 'Access denied: Invalid or unauthorized video path.' });
-    }
-
-    const { canonicalPath: canonicalVideoPath, uploadRecord: videoUploadRecord } =
-      await resolveCanonicalUploadRecord(videoPathValidation.resolvedPath);
-
-    // Reject internal derived proxy/frame artifacts from being submitted directly as new upload inputs
     const proxiesDir = path.resolve(uploadDir, 'proxies');
     const framesDir = path.resolve(uploadDir, 'frames');
-    if (
-      canonicalVideoPath === proxiesDir ||
-      canonicalVideoPath.startsWith(proxiesDir + path.sep) ||
-      canonicalVideoPath === framesDir ||
-      canonicalVideoPath.startsWith(framesDir + path.sep)
-    ) {
-      return res.status(403).json({ error: 'Access denied: Unauthorized video resource.' });
-    }
+    const isDerivedArtifactPath = (p: string): boolean =>
+      p === proxiesDir ||
+      p.startsWith(proxiesDir + path.sep) ||
+      p === framesDir ||
+      p.startsWith(framesDir + path.sep);
 
     // Validate parentScanId ownership first if supplied
     let parentScan: ScanJob | null = null;
@@ -2778,44 +2770,127 @@ apiRouter.post('/scans', async (req: Request, res: Response) => {
       }
     }
 
-    // Fail-closed ownership verification of video file:
-    // Require either a valid upload record owned by user.id OR an authorized rescan explicitly reusing parentScan's own videoPath.
-    let videoAuthorized = false;
-    if (videoUploadRecord) {
-      if (videoUploadRecord.userId !== user.id) {
-        return res.status(403).json({ error: 'Access denied: Unauthorized video resource.' });
+    let canonicalVideoPath = '';
+    let resolvedVideoFilename = typeof videoFilename === 'string' && videoFilename.trim() ? videoFilename : '';
+
+    if (hasVideoFileId) {
+      if (typeof videoFileId !== 'string' || /[\/\\]/.test(videoFileId.trim()) || videoFileId.includes('..')) {
+        return res.status(403).json({ error: 'Access denied: Invalid or unauthorized video identifier.' });
       }
-      if (videoUploadRecord.type && videoUploadRecord.type !== 'video') {
+      const cleanFileId = videoFileId.trim();
+      const uploadById = await storage.uploads.getUpload(cleanFileId);
+      if (!uploadById || uploadById.userId !== user.id) {
+        return res.status(403).json({ error: 'Access denied: Video asset has no trusted ownership record for the authenticated user.' });
+      }
+      if (uploadById.type && uploadById.type !== 'video') {
         return res.status(403).json({ error: 'Access denied: Referenced asset is not an authorized video upload.' });
       }
-      videoAuthorized = true;
-    } else if (parentScan && isRescan === true && parentScan.videoPath) {
-      let parentCanonicalPath: string;
-      try {
-        parentCanonicalPath = fs.existsSync(parentScan.videoPath)
-          ? fs.realpathSync(parentScan.videoPath)
-          : path.resolve(parentScan.videoPath);
-      } catch {
-        parentCanonicalPath = path.resolve(parentScan.videoPath);
+      const idPathValidation = validateSafeStoragePath(uploadById.filePath, { mustExist: true });
+      if (!idPathValidation.isSafe) {
+        return res.status(403).json({ error: 'Access denied: Invalid or unauthorized video path.' });
       }
-      if (parentScan.userId === user.id && parentCanonicalPath === canonicalVideoPath) {
+      const { canonicalPath } = await resolveCanonicalUploadRecord(idPathValidation.resolvedPath);
+      if (isDerivedArtifactPath(canonicalPath)) {
+        return res.status(403).json({ error: 'Access denied: Unauthorized video resource.' });
+      }
+      const canonicalVideoOwner = await getMediaOwner(canonicalPath);
+      if (canonicalVideoOwner && canonicalVideoOwner.userId !== user.id) {
+        return res.status(403).json({ error: 'Access denied: Conflicting ownership for referenced video resource.' });
+      }
+      canonicalVideoPath = canonicalPath;
+      if (!resolvedVideoFilename) {
+        resolvedVideoFilename = uploadById.filename || path.basename(canonicalPath);
+      }
+    } else {
+      if (typeof videoPath !== 'string') {
+        return res.status(400).json({ error: 'Valid video file path or identifier is required.' });
+      }
+      // Security: Strict Safe Upload Path Traversal & Symlink Check (before any file/media inspection)
+      const videoPathValidation = validateSafeStoragePath(videoPath, { mustExist: true });
+      if (!videoPathValidation.isSafe) {
+        return res.status(403).json({ error: 'Access denied: Invalid or unauthorized video path.' });
+      }
+
+      const { canonicalPath, uploadRecord: videoUploadRecord } =
+        await resolveCanonicalUploadRecord(videoPathValidation.resolvedPath);
+
+      // Reject internal derived proxy/frame artifacts from being submitted directly as new upload inputs
+      if (isDerivedArtifactPath(canonicalPath)) {
+        return res.status(403).json({ error: 'Access denied: Unauthorized video resource.' });
+      }
+
+      // Fail-closed ownership verification of video file:
+      // Require either a valid upload record owned by user.id OR an authorized rescan explicitly reusing parentScan's own videoPath.
+      let videoAuthorized = false;
+      if (videoUploadRecord) {
+        if (videoUploadRecord.userId !== user.id) {
+          return res.status(403).json({ error: 'Access denied: Unauthorized video resource.' });
+        }
+        if (videoUploadRecord.type && videoUploadRecord.type !== 'video') {
+          return res.status(403).json({ error: 'Access denied: Referenced asset is not an authorized video upload.' });
+        }
         videoAuthorized = true;
+      } else if (parentScan && isRescan === true && parentScan.videoPath) {
+        let parentCanonicalPath: string;
+        try {
+          parentCanonicalPath = fs.existsSync(parentScan.videoPath)
+            ? fs.realpathSync(parentScan.videoPath)
+            : path.resolve(parentScan.videoPath);
+        } catch {
+          parentCanonicalPath = path.resolve(parentScan.videoPath);
+        }
+        if (parentScan.userId === user.id && parentCanonicalPath === canonicalPath) {
+          videoAuthorized = true;
+        }
       }
-    }
 
-    if (!videoAuthorized) {
-      return res.status(403).json({ error: 'Access denied: Video asset has no trusted ownership record for the authenticated user.' });
-    }
+      if (!videoAuthorized) {
+        return res.status(403).json({ error: 'Access denied: Video asset has no trusted ownership record for the authenticated user.' });
+      }
 
-    // Defense-in-depth: detect any conflicting scan ownership record referencing the exact canonical video path
-    const canonicalVideoOwner = await getMediaOwner(canonicalVideoPath);
-    if (canonicalVideoOwner && canonicalVideoOwner.userId !== user.id) {
-      return res.status(403).json({ error: 'Access denied: Conflicting ownership for referenced video resource.' });
+      // Defense-in-depth: detect any conflicting scan ownership record referencing the exact canonical video path
+      const canonicalVideoOwner = await getMediaOwner(canonicalPath);
+      if (canonicalVideoOwner && canonicalVideoOwner.userId !== user.id) {
+        return res.status(403).json({ error: 'Access denied: Conflicting ownership for referenced video resource.' });
+      }
+
+      canonicalVideoPath = canonicalPath;
     }
 
     // Security: Path Traversal, Symlink & Fail-Closed Ownership check for optional thumbnail
     let verifiedThumbnailPath: string | undefined;
-    if (thumbnailPath !== undefined && thumbnailPath !== null && String(thumbnailPath).trim() !== '') {
+    let resolvedThumbFilename = typeof thumbnailFilename === 'string' && thumbnailFilename.trim() ? thumbnailFilename : undefined;
+
+    if (thumbnailFileId !== undefined && thumbnailFileId !== null && String(thumbnailFileId).trim() !== '') {
+      if (typeof thumbnailFileId !== 'string' || /[\/\\]/.test(thumbnailFileId.trim()) || thumbnailFileId.includes('..')) {
+        return res.status(403).json({ error: 'Access denied: Invalid or unauthorized thumbnail identifier.' });
+      }
+      const cleanThumbId = thumbnailFileId.trim();
+      const thumbById = await storage.uploads.getUpload(cleanThumbId);
+      if (!thumbById || thumbById.userId !== user.id) {
+        return res.status(403).json({ error: 'Access denied: Thumbnail asset has no trusted ownership record for the authenticated user.' });
+      }
+      if (thumbById.type && thumbById.type !== 'thumbnail') {
+        return res.status(403).json({ error: 'Access denied: Referenced thumbnail asset is not an authorized thumbnail upload.' });
+      }
+      const thumbIdPathValidation = validateSafeStoragePath(thumbById.filePath, { mustExist: true });
+      if (!thumbIdPathValidation.isSafe) {
+        return res.status(403).json({ error: 'Access denied: Invalid or unauthorized thumbnail path.' });
+      }
+      const { canonicalPath: canonicalThumbPath } =
+        await resolveCanonicalUploadRecord(thumbIdPathValidation.resolvedPath);
+      if (isDerivedArtifactPath(canonicalThumbPath)) {
+        return res.status(403).json({ error: 'Access denied: Unauthorized thumbnail resource.' });
+      }
+      const canonicalThumbOwner = await getMediaOwner(canonicalThumbPath);
+      if (canonicalThumbOwner && canonicalThumbOwner.userId !== user.id) {
+        return res.status(403).json({ error: 'Access denied: Conflicting ownership for referenced thumbnail resource.' });
+      }
+      verifiedThumbnailPath = canonicalThumbPath;
+      if (!resolvedThumbFilename) {
+        resolvedThumbFilename = thumbById.filename;
+      }
+    } else if (thumbnailPath !== undefined && thumbnailPath !== null && String(thumbnailPath).trim() !== '') {
       if (typeof thumbnailPath !== 'string') {
         return res.status(400).json({ error: 'Invalid thumbnail path.' });
       }
@@ -2843,7 +2918,8 @@ apiRouter.post('/scans', async (req: Request, res: Response) => {
 
     // Authoritative media inspection & credit preflight ONLY AFTER all ownership/path checks succeed
     const effectiveScanMode = (scanMode === 'deep' ? 'deep' : 'standard') as ScanMode;
-    const metadata = await mediaInspector.inspect(canonicalVideoPath, videoFilename || path.basename(canonicalVideoPath));
+    const effectiveVideoFilename = resolvedVideoFilename || path.basename(canonicalVideoPath);
+    const metadata = await mediaInspector.inspect(canonicalVideoPath, effectiveVideoFilename);
     const requiredCredits = creditService.calculateRequiredCredits(metadata.durationSeconds, effectiveScanMode);
     const isOwnerTesting = isVerifiedOwnerUser(user, process.env);
 
@@ -2860,13 +2936,13 @@ apiRouter.post('/scans', async (req: Request, res: Response) => {
     const scanJob: ScanJob = {
       id: scanId,
       userId: user.id,
-      videoTitle: videoTitle || videoFilename || 'Untitled Video',
+      videoTitle: videoTitle || effectiveVideoFilename || 'Untitled Video',
       videoDescription: videoDescription || '',
       videoTags: Array.isArray(videoTags) ? videoTags : undefined,
-      videoFilename: videoFilename || path.basename(canonicalVideoPath),
+      videoFilename: effectiveVideoFilename,
       videoPath: canonicalVideoPath,
       thumbnailPath: verifiedThumbnailPath,
-      thumbnailFilename: thumbnailFilename || undefined,
+      thumbnailFilename: resolvedThumbFilename || undefined,
       scanMode: effectiveScanMode,
       status: 'QUEUED',
       currentStage: 'Upload',
@@ -3358,6 +3434,33 @@ apiRouter.post('/scans/:id/rescan', requireAuthMiddleware, validateRescanAuthori
         type: 'video',
         createdAt: new Date().toISOString()
       });
+    } else if (req.body.videoFileId !== undefined && req.body.videoFileId !== null && String(req.body.videoFileId).trim() !== '') {
+      if (typeof req.body.videoFileId !== 'string' || /[\/\\]/.test(req.body.videoFileId.trim()) || req.body.videoFileId.includes('..')) {
+        return res.status(403).json({ error: 'Access denied: Invalid or unauthorized video identifier.' });
+      }
+      const cleanRescanFileId = req.body.videoFileId.trim();
+      const uploadRec = await storage.uploads.getUpload(cleanRescanFileId);
+      if (!uploadRec || uploadRec.userId !== user.id) {
+        return res.status(403).json({ error: 'Access denied: Video asset has no trusted ownership record for the authenticated user.' });
+      }
+      if (uploadRec.type && uploadRec.type !== 'video') {
+        return res.status(403).json({ error: 'Access denied: Referenced asset is not an authorized video upload.' });
+      }
+      const rescanPathValidation = validateSafeStoragePath(uploadRec.filePath, { mustExist: true });
+      if (!rescanPathValidation.isSafe) {
+        return res.status(403).json({ error: 'Access denied: Invalid or unauthorized video path.' });
+      }
+      const { canonicalPath: canonicalRescanPath } =
+        await resolveCanonicalUploadRecord(rescanPathValidation.resolvedPath);
+      if (isDerivedArtifactPath(canonicalRescanPath)) {
+        return res.status(403).json({ error: 'Access denied: Unauthorized video resource.' });
+      }
+      const canonicalRescanOwner = await getMediaOwner(canonicalRescanPath);
+      if (canonicalRescanOwner && canonicalRescanOwner.userId !== user.id) {
+        return res.status(403).json({ error: 'Access denied: Conflicting ownership for referenced video resource.' });
+      }
+      filePath = canonicalRescanPath;
+      filename = req.body.videoFilename || uploadRec.filename || path.basename(filePath);
     } else if (req.body.videoPath !== undefined && req.body.videoPath !== null && String(req.body.videoPath).trim() !== '') {
       if (typeof req.body.videoPath !== 'string') {
         return res.status(403).json({ error: 'Access denied: Invalid or unauthorized video path.' });

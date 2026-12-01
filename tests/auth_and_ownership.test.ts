@@ -484,7 +484,11 @@ export async function runAuthAndOwnershipTests() {
       });
       assert(upVidResA.status === 200, 'WS3 setup: User A uploads valid MP4 (200 OK)');
       const upVidDataA = await upVidResA.json();
-      ws3CleanupFiles.push(upVidDataA.filePath);
+      assert(upVidDataA.filePath === undefined && !JSON.stringify(upVidDataA).includes(process.cwd()), 'WS3 setup: POST /uploads omits host filesystem filePath');
+      assert(upVidDataA.mediaUrl === `/uploads/${upVidDataA.fileId}`, 'WS3 setup: POST /uploads returns safe public mediaUrl');
+      const upVidRecA = await storage.uploads.getUpload(upVidDataA.fileId);
+      assert(Boolean(upVidRecA?.filePath), 'WS3 setup: Upload record stores disk path server-side');
+      ws3CleanupFiles.push(upVidRecA!.filePath);
       ws3CleanupUploadIds.push(upVidDataA.fileId);
 
       const upThumbFormA = new FormData();
@@ -496,7 +500,11 @@ export async function runAuthAndOwnershipTests() {
       });
       assert(upThumbResA.status === 200, 'WS3 setup: User A uploads valid JPG thumbnail (200 OK)');
       const upThumbDataA = await upThumbResA.json();
-      ws3CleanupFiles.push(upThumbDataA.filePath);
+      assert(upThumbDataA.filePath === undefined && !JSON.stringify(upThumbDataA).includes(process.cwd()), 'WS3 setup: POST /uploads/thumbnail omits host filesystem filePath');
+      assert(upThumbDataA.mediaUrl === `/uploads/${upThumbDataA.fileId}`, 'WS3 setup: POST /uploads/thumbnail returns safe public mediaUrl');
+      const upThumbRecA = await storage.uploads.getUpload(upThumbDataA.fileId);
+      assert(Boolean(upThumbRecA?.filePath), 'WS3 setup: Thumbnail upload record stores disk path server-side');
+      ws3CleanupFiles.push(upThumbRecA!.filePath);
       ws3CleanupUploadIds.push(upThumbDataA.fileId);
 
       // Give User B their own valid uploaded video for cross-resource conflict tests
@@ -509,10 +517,13 @@ export async function runAuthAndOwnershipTests() {
       });
       assert(upVidResB.status === 200, 'WS3 setup: User B uploads valid MP4 (200 OK)');
       const upVidDataB = await upVidResB.json();
-      ws3CleanupFiles.push(upVidDataB.filePath);
+      assert(upVidDataB.filePath === undefined, 'WS3 setup: User B POST /uploads omits filePath');
+      const upVidRecB = await storage.uploads.getUpload(upVidDataB.fileId);
+      assert(Boolean(upVidRecB?.filePath), 'WS3 setup: User B upload record stores disk path server-side');
+      ws3CleanupFiles.push(upVidRecB!.filePath);
       ws3CleanupUploadIds.push(upVidDataB.fileId);
 
-      // Test 3.4 (WS3 Case 2): User A uses own videoPath + untracked thumbnailPath -> 403
+      // Test 3.4 (WS3 Case 2): User A uses own videoFileId + untracked thumbnailPath -> 403
       const untrackedThumbPath = path.resolve(uploadsDir, `untracked_thumb_ws3_${Date.now()}.jpg`);
       fs.writeFileSync(untrackedThumbPath, fs.readFileSync(realThumbTmp));
       ws3CleanupFiles.push(untrackedThumbPath);
@@ -524,15 +535,15 @@ export async function runAuthAndOwnershipTests() {
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
-          videoPath: upVidDataA.filePath,
+          videoFileId: upVidDataA.fileId,
           videoFilename: 'user_a_ws3.mp4',
           thumbnailPath: untrackedThumbPath,
           thumbnailFilename: 'untracked_thumb.jpg'
         })
       });
-      assert(untrackedThumbRes.status === 403, 'WS3 Case 2: Valid videoPath + untracked thumbnailPath is rejected (403 Forbidden)');
+      assert(untrackedThumbRes.status === 403, 'WS3 Case 2: Valid videoFileId + untracked thumbnailPath is rejected (403 Forbidden)');
 
-      // Test 3.5 (WS3 Case 3 & 4): User B uses own videoPath + User A thumbnailPath -> 403 (and no User A leak)
+      // Test 3.5 (WS3 Case 3 & 4): User B uses own videoFileId + User A thumbnailFileId -> 403 (and no User A leak)
       const crossThumbRes = await fetch(`${baseUrl}/scans`, {
         method: 'POST',
         headers: {
@@ -540,17 +551,31 @@ export async function runAuthAndOwnershipTests() {
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
-          videoPath: upVidDataB.filePath,
+          videoFileId: upVidDataB.fileId,
           videoFilename: 'user_b_ws3.mp4',
-          thumbnailPath: upThumbDataA.filePath,
+          thumbnailFileId: upThumbDataA.fileId,
           thumbnailFilename: 'stolen_thumb.jpg'
         })
       });
-      assert(crossThumbRes.status === 403, 'WS3 Case 4: User B using User A thumbnailPath with own video is rejected (403 Forbidden)');
+      assert(crossThumbRes.status === 403, 'WS3 Case 4: User B using User A thumbnailFileId with own video is rejected (403 Forbidden)');
       const crossThumbBody = await crossThumbRes.text();
       assert(!crossThumbBody.includes(userA.id) && !crossThumbBody.includes(userA.email), 'Cross-user thumbnail 403 does not leak User A identity');
 
-      // Test 3.6 (WS3 Case 5): User B supplies User A parentScanId even with User B's own videoPath -> 403
+      // Test 3.5b: User B uses User A videoFileId -> 403
+      const crossVidIdRes = await fetch(`${baseUrl}/scans`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenB}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          videoFileId: upVidDataA.fileId,
+          videoFilename: 'stolen_vid.mp4'
+        })
+      });
+      assert(crossVidIdRes.status === 403, 'WS3 Case 4b: User B using User A videoFileId is rejected (403 Forbidden)');
+
+      // Test 3.6 (WS3 Case 5): User B supplies User A parentScanId even with User B's own videoFileId -> 403
       const crossParentRes = await fetch(`${baseUrl}/scans`, {
         method: 'POST',
         headers: {
@@ -558,7 +583,7 @@ export async function runAuthAndOwnershipTests() {
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
-          videoPath: upVidDataB.filePath,
+          videoFileId: upVidDataB.fileId,
           videoFilename: 'user_b_ws3.mp4',
           parentScanId: scanA.id,
           isRescan: true
@@ -566,7 +591,7 @@ export async function runAuthAndOwnershipTests() {
       });
       assert(crossParentRes.status === 403, 'WS3 Case 5: parentScanId owned by another user is rejected (403 Forbidden)');
 
-      // Test 3.7 (WS3 Case 6a): Symlink inside uploads/ pointing outside allowed root (/etc/passwd) -> 403
+      // Test 3.7 (WS3 Case 6a): Symlink inside uploads/ pointing outside allowed root (/etc/hosts) -> 403
       const externalSymlink = path.resolve(uploadsDir, `ext_symlink_ws3_${Date.now()}.mp4`);
       if (fs.existsSync('/etc/hosts')) {
         fs.symlinkSync('/etc/hosts', externalSymlink);
@@ -587,7 +612,7 @@ export async function runAuthAndOwnershipTests() {
 
       // Test 3.8 (WS3 Case 6b): Symlink inside uploads/ pointing to User A's uploaded video accessed by User B -> 403
       const aliasSymlink = path.resolve(uploadsDir, `alias_symlink_ws3_${Date.now()}.mp4`);
-      fs.symlinkSync(upVidDataA.filePath, aliasSymlink);
+      fs.symlinkSync(upVidRecA!.filePath, aliasSymlink);
       ws3CleanupFiles.push(aliasSymlink);
       const symlinkCrossUserRes = await fetch(`${baseUrl}/scans`, {
         method: 'POST',
@@ -602,7 +627,7 @@ export async function runAuthAndOwnershipTests() {
       });
       assert(symlinkCrossUserRes.status === 403, 'WS3 Case 6b: Symlink resolving to User A upload is rejected for User B (403 Forbidden)');
 
-      // Test 3.9 (WS3 Case 8): Client-supplied forged userId rejected even if videoPath is owned by requester
+      // Test 3.9 (WS3 Case 8): Client-supplied forged userId rejected even if videoFileId is owned by requester
       const forgedUserIdRes = await fetch(`${baseUrl}/scans`, {
         method: 'POST',
         headers: {
@@ -611,7 +636,7 @@ export async function runAuthAndOwnershipTests() {
         },
         body: JSON.stringify({
           userId: userA.id,
-          videoPath: upVidDataB.filePath,
+          videoFileId: upVidDataB.fileId,
           videoFilename: 'user_b_ws3.mp4'
         })
       });
@@ -640,7 +665,7 @@ export async function runAuthAndOwnershipTests() {
         },
         body: JSON.stringify({
           userId: userB.id,
-          videoPath: upVidDataA.filePath,
+          videoFileId: upVidDataA.fileId,
           videoFilename: 'user_a_ws3.mp4'
         })
       });
@@ -677,7 +702,7 @@ export async function runAuthAndOwnershipTests() {
       assert(userBScansAfter === userBScansBefore, 'WS3 Case 9b: Zero scan jobs created for User B on rejected attempts');
       assert(userACreditsAfter === userACreditsBefore, 'WS3 Case 9c: User A credits untouched after rejected untracked attempts');
 
-      // Test 3.11 (WS3 Case 10): Positive Control — User A creates scan with own legitimately uploaded video + thumbnail -> 201
+      // Test 3.11 (WS3 Case 10): Positive Control — User A creates scan with own legitimately uploaded videoFileId + thumbnailFileId -> 201
       const positiveScanRes = await fetch(`${baseUrl}/scans`, {
         method: 'POST',
         headers: {
@@ -685,18 +710,19 @@ export async function runAuthAndOwnershipTests() {
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
-          videoPath: upVidDataA.filePath,
+          videoFileId: upVidDataA.fileId,
           videoFilename: 'user_a_ws3.mp4',
-          thumbnailPath: upThumbDataA.filePath,
+          thumbnailFileId: upThumbDataA.fileId,
           thumbnailFilename: 'user_a_ws3_thumb.jpg',
           videoTitle: 'WS3 Authorized Positive Control Scan',
           scanMode: 'standard'
         })
       });
-      assert(positiveScanRes.status === 201, 'WS3 Case 10: User A creates scan with own uploaded video + thumbnail (201 Created)');
+      assert(positiveScanRes.status === 201, 'WS3 Case 10: User A creates scan with own uploaded videoFileId + thumbnailFileId (201 Created)');
       const positiveScanJob = await positiveScanRes.json();
       assert(positiveScanJob.userId === userA.id, 'WS3 Case 10b: Created scan is attributed strictly to authenticated User A');
       assert(positiveScanJob.id && positiveScanJob.status === 'QUEUED', 'WS3 Case 10c: Scan queued properly');
+      assert(positiveScanJob.videoPath === '[REDACTED_PATH]', 'WS3 Case 10d: Scan response redacts host videoPath');
 
       // Poll briefly for background job completion so temp artifacts can be cleaned up cleanly
       for (let i = 0; i < 40; i++) {
@@ -831,16 +857,19 @@ export async function runAuthAndOwnershipTests() {
       assert(validThumbRes.status === 200, 'Authenticated valid thumbnail upload succeeds (200 OK)');
       const validThumbData = await validThumbRes.json();
       assert(!!validThumbData.fileId, 'Upload response contains fileId');
+      assert(validThumbData.filePath === undefined && !JSON.stringify(validThumbData).includes(process.cwd()), 'Upload response omits host filesystem filePath');
+      assert(validThumbData.mediaUrl === `/uploads/${validThumbData.fileId}`, 'Upload response contains safe mediaUrl');
       assert(validThumbData.thumbnailMetadata?.isStandardAspect === true, 'Upload response contains inspected metadata');
 
       // Verify upload record ownership in storage
       const uploadRecord = await storage.uploads.getUpload(validThumbData.fileId);
       assert(uploadRecord?.userId === userA.id, 'Upload record ownership is strictly tied to authenticated user');
 
-      // Clean up uploaded test thumbnail file
-      if (validThumbData.filePath && fs.existsSync(validThumbData.filePath)) {
-        try { fs.unlinkSync(validThumbData.filePath); } catch {}
+      // Clean up uploaded test thumbnail file via server-side storage record
+      if (uploadRecord?.filePath && fs.existsSync(uploadRecord.filePath)) {
+        try { fs.unlinkSync(uploadRecord.filePath); } catch {}
       }
+      await storage.uploads.deleteUpload(validThumbData.fileId);
     } finally {
       if (fs.existsSync(testThumbFixturePath)) {
         try { fs.unlinkSync(testThumbFixturePath); } catch {}

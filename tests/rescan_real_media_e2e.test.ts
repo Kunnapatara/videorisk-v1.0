@@ -109,6 +109,7 @@ export async function runRealMediaRescanE2ETests(): Promise<RealMediaScenarioObs
     const { SqliteStorageRepository } = await import('../src/server/storage/sqliteStorage');
     const { JobOrchestrator } = await import('../src/server/pipeline/jobOrchestrator');
     const { verifyFingerprintPayloadIntegrity } = await import('../src/server/services/intelligenceRepositoryService');
+    const { compareFrameSignatures } = await import('../src/server/intelligence/fingerprintMatcher');
 
     repo = new SqliteStorageRepository(isolatedDbPath, {
       ...process.env,
@@ -131,7 +132,7 @@ export async function runRealMediaRescanE2ETests(): Promise<RealMediaScenarioObs
     // Using dynamic motion/zoom prevents intra-clip self-matches within a single 6s segment
     generateSegmentClip(
       segA,
-      'mandelbrot=size=640x360:rate=25:maxiter=45:start_scale=2.2,trim=duration=6,format=yuv420p',
+      'mandelbrot=size=640x360:rate=25:maxiter=45:start_scale=2.2:end_scale=1.9:end_pts=6,trim=duration=6,format=yuv420p',
       '0.35*(sin(2*PI*320*t)+0.8*sin(2*PI*1600*t))*(0.7+0.3*sin(2*PI*2*t))',
       6
     );
@@ -149,7 +150,7 @@ export async function runRealMediaRescanE2ETests(): Promise<RealMediaScenarioObs
     );
     generateSegmentClip(
       segX,
-      'sierpinski=size=640x360:rate=25:seed=77:type=triangle,trim=duration=6,hue=H=t*1.4,format=yuv420p',
+      'cellauto=s=640x360:rate=25:rule=126:seed=777:scroll=1,hue=h=90,trim=duration=6,format=yuv420p',
       '0.35*(sin(2*PI*510*t)+0.8*sin(2*PI*2100*t))*(0.7+0.3*sin(2*PI*7*t))',
       6
     );
@@ -301,8 +302,39 @@ export async function runRealMediaRescanE2ETests(): Promise<RealMediaScenarioObs
       Boolean(baselineRepeatIssue),
       `Baseline real FFmpeg scan MUST detect genuine repeated_visual_footage (topIssues: ${JSON.stringify(baseline.report.topIssues.map((t) => `${t.type}@${t.where}`))})`
     );
+
+    // Verify frame diversity inside segA ([0..6s]) and authentic match to repeated segA ([12..18s])
+    const baseVisFp = baseline.fingerprints.find((f) => f.fingerprintType === 'visual_dhash_sequence');
+    assert(Boolean(baseVisFp && Array.isArray(baseVisFp.payload)), 'Baseline visual fingerprint payload present');
+    const visPayload = (baseVisFp!.payload || []) as import('../src/types').StoredVisualSignature[];
+    const segASigs = visPayload.filter((s) => s.timestamp >= 0 && s.timestamp < 5.5);
+    assert(segASigs.length >= 5, `segA must yield >= 5 visual signature samples (got ${segASigs.length})`);
+    assert(segASigs.every((s) => s.stdDevY >= 2.5), 'Every segA sample must be genuinely textured (stdDevY >= 2.5)');
+    const distinctSegAHashes = new Set(segASigs.map((s) => s.hGrad));
+    assert(distinctSegAHashes.size >= 4, `segA frames must be perceptually diverse (got ${distinctSegAHashes.size} distinct hashes across ${segASigs.length} frames)`);
+    for (let i = 0; i < segASigs.length; i++) {
+      for (let j = i + 2; j < segASigs.length; j++) {
+        const selfCmp = compareFrameSignatures(segASigs[i], segASigs[j]);
+        assert(!selfCmp.isMatch, `segA non-adjacent frames t=${segASigs[i].timestamp}s and t=${segASigs[j].timestamp}s must not collapse into identical clones (sim=${selfCmp.similarity})`);
+      }
+    }
+
+    // Verify baseline issue spans repeated [00:12-00:18] and references anchor [00:00-00:06]
+    const spanMatches = Array.from(String(baselineRepeatIssue!.where || '').matchAll(/(\d{1,2}):(\d{2})/g));
+    assert(spanMatches.length >= 2, `Baseline repeated_visual_footage issue must include start/end span (got "${baselineRepeatIssue!.where}")`);
+    const repStartSec = parseInt(spanMatches[0][1], 10) * 60 + parseInt(spanMatches[0][2], 10);
+    const repEndSec = parseInt(spanMatches[1][1], 10) * 60 + parseInt(spanMatches[1][2], 10);
+    assert(repStartSec <= 15 && repEndSec >= 15, `Baseline repeated_visual_footage span [${repStartSec}..${repEndSec}] must overlap [12..18s]`);
+    const issueCombinedEvidence = `${baselineRepeatIssue!.where} ${baselineRepeatIssue!.evidence || ''} ${baselineRepeatIssue!.why || ''}`;
+    assert(/00:0[0-5]/.test(issueCombinedEvidence), `Baseline repeated_visual_footage evidence must reference anchor [00:00-00:06] (got "${issueCombinedEvidence}")`);
+
+    const baselineRepeatIssueWhat = baselineRepeatIssue!.what;
+    const baselineRepeatHistory = baseline.history.find((h) => h.detectionType === 'reused_content');
+    assert(Boolean(baselineRepeatHistory), 'Baseline detection history records reused_content event');
+
     console.log(
       `  ✓ Baseline: sha256=${baseSha.slice(0, 16)}..., duration=${baseline.scan.metadata?.durationSeconds}s, ` +
+      `segADiverse=${distinctSegAHashes.size}/${segASigs.length}, ` +
       `fingerprints=${baseline.fingerprints.length}, issues=${JSON.stringify(baseline.report.topIssues.map((t) => `${t.type}@${t.where}`))}`
     );
 
@@ -333,9 +365,15 @@ export async function runRealMediaRescanE2ETests(): Promise<RealMediaScenarioObs
       `Scenario A must classify REENCODED_IDENTICAL (got ${scenA.comparison!.mediaIdentity?.fingerprintVerificationStatus})`
     );
     assert(scenA.comparison!.resolvedIssues.length === 0, 'Scenario A MUST NOT mark re-encoded unchanged video as resolved');
-    assert(scenA.comparison!.remainingIssues.length >= 1, `Scenario A MUST retain persisting issue (remaining=${JSON.stringify(scenA.comparison!.remainingIssues)}, notVerified=${JSON.stringify(scenA.comparison!.notVerifiedIssues)})`);
+    assert(
+      scenA.comparison!.remainingIssues.some((item) => item.includes(baselineRepeatIssueWhat)),
+      `Scenario A MUST trace exact baseline issue "${baselineRepeatIssueWhat}" in remainingIssues (got ${JSON.stringify(scenA.comparison!.remainingIssues)})`
+    );
     assert(!scenA.history.some((h) => h.resultStatus === 'Resolved'), 'Scenario A detection history MUST NOT contain Resolved');
-    assert(scenA.history.some((h) => h.resultStatus === 'Still Present'), 'Scenario A detection history marks Still Present');
+    assert(
+      scenA.history.some((h) => h.detectionKey === baselineRepeatHistory!.detectionKey && h.resultStatus === 'Still Present'),
+      'Scenario A detection history traces baseline detectionKey as Still Present'
+    );
 
     observations.push({
       scenario: 'A: Re-encoded Unchanged',
@@ -376,8 +414,15 @@ export async function runRealMediaRescanE2ETests(): Promise<RealMediaScenarioObs
       `Scenario B verification status should align shifted timeline (got ${scenB.comparison!.mediaIdentity?.fingerprintVerificationStatus})`
     );
     assert(scenB.comparison!.resolvedIssues.length === 0, 'Scenario B MUST NOT resolve shifted defect');
-    assert(scenB.comparison!.remainingIssues.length >= 1, 'Scenario B MUST match shifted repeated segment as remaining issue');
+    assert(
+      scenB.comparison!.remainingIssues.some((item) => item.includes(baselineRepeatIssueWhat)),
+      `Scenario B MUST trace exact baseline issue "${baselineRepeatIssueWhat}" in remainingIssues (got ${JSON.stringify(scenB.comparison!.remainingIssues)})`
+    );
     assert(!scenB.history.some((h) => h.resultStatus === 'Resolved'), 'Scenario B detection history MUST NOT contain Resolved');
+    assert(
+      scenB.history.some((h) => h.detectionType === 'reused_content' && h.resultStatus === 'Still Present'),
+      'Scenario B detection history records Still Present for shifted reused_content'
+    );
 
     observations.push({
       scenario: 'B: +6s Intro Prepended',
@@ -408,9 +453,15 @@ export async function runRealMediaRescanE2ETests(): Promise<RealMediaScenarioObs
       parentScanId: baseline.scan.id,
     });
     assert(scenC.comparison !== null, 'Scenario C comparison persisted');
-    assert(scenC.comparison!.resolvedIssues.length >= 1, `Scenario C MUST verify resolution of excised segment (notVerified=${JSON.stringify(scenC.comparison!.notVerifiedIssues)})`);
+    assert(
+      scenC.comparison!.resolvedIssues.includes(baselineRepeatIssueWhat),
+      `Scenario C MUST trace exact baseline issue "${baselineRepeatIssueWhat}" in resolvedIssues (got ${JSON.stringify(scenC.comparison!.resolvedIssues)}, notVerified=${JSON.stringify(scenC.comparison!.notVerifiedIssues)})`
+    );
     assert(scenC.comparison!.remainingIssues.length === 0, 'Scenario C must have 0 remaining issues');
-    assert(scenC.history.some((h) => h.resultStatus === 'Resolved'), 'Scenario C detection history records Resolved');
+    assert(
+      scenC.history.some((h) => h.detectionKey === baselineRepeatHistory!.detectionKey && h.resultStatus === 'Resolved'),
+      'Scenario C detection history traces baseline detectionKey as Resolved'
+    );
 
     observations.push({
       scenario: 'C: Complete Excision',
@@ -446,9 +497,19 @@ export async function runRealMediaRescanE2ETests(): Promise<RealMediaScenarioObs
       `Scenario D MUST classify as UNRELATED_MEDIA (got ${scenD.comparison!.mediaIdentity?.fingerprintVerificationStatus})`
     );
     assert(scenD.comparison!.resolvedIssues.length === 0, 'Scenario D MUST NOT resolve unrelated upload');
-    assert((scenD.comparison!.notVerifiedIssues ?? []).length >= 1, 'Scenario D MUST mark prior issues NOT VERIFIED');
+    assert(
+      (scenD.comparison!.notVerifiedIssues ?? []).some((item) => item.includes(baselineRepeatIssueWhat)),
+      `Scenario D MUST trace exact baseline issue "${baselineRepeatIssueWhat}" in notVerifiedIssues`
+    );
     assert(!scenD.history.some((h) => h.resultStatus === 'Resolved'), 'Scenario D detection history MUST NOT contain Resolved');
-    assert(scenD.history.some((h) => h.resultStatus === 'NOT VERIFIED'), 'Scenario D detection history records NOT VERIFIED');
+    assert(
+      scenD.history.some(
+        (h) =>
+          h.resultStatus === 'NOT VERIFIED' &&
+          String(h.verificationReason || '').includes(baselineRepeatIssueWhat)
+      ),
+      'Scenario D detection history traces baseline issue as NOT VERIFIED'
+    );
 
     observations.push({
       scenario: 'D: Unrelated Upload',
@@ -482,6 +543,11 @@ export async function runRealMediaRescanE2ETests(): Promise<RealMediaScenarioObs
     assert(
       scenE.comparison!.resolvedIssues.length === 0,
       `Scenario E MUST NOT falsely resolve when 4s of 6s repeated segment remains (resolved=${JSON.stringify(scenE.comparison!.resolvedIssues)})`
+    );
+    assert(
+      scenE.comparison!.remainingIssues.some((item) => item.includes(baselineRepeatIssueWhat)) ||
+        (scenE.comparison!.notVerifiedIssues ?? []).some((item) => item.includes(baselineRepeatIssueWhat)),
+      'Scenario E MUST trace exact baseline issue in remainingIssues or notVerifiedIssues'
     );
     assert(
       !scenE.history.some((h) => h.resultStatus === 'Resolved'),
@@ -520,6 +586,11 @@ export async function runRealMediaRescanE2ETests(): Promise<RealMediaScenarioObs
     assert(
       scenF.comparison!.resolvedIssues.length === 0,
       `Scenario F MUST NOT falsely resolve defect compressed at 1.2x speed (resolved=${JSON.stringify(scenF.comparison!.resolvedIssues)})`
+    );
+    assert(
+      scenF.comparison!.remainingIssues.some((item) => item.includes(baselineRepeatIssueWhat)) ||
+        (scenF.comparison!.notVerifiedIssues ?? []).some((item) => item.includes(baselineRepeatIssueWhat)),
+      'Scenario F MUST trace exact baseline issue in remainingIssues or notVerifiedIssues'
     );
     assert(
       !scenF.history.some((h) => h.resultStatus === 'Resolved'),

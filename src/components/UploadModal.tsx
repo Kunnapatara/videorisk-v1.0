@@ -134,12 +134,12 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
       const uploadData = await parseApiResponse<{
         fileId: string;
-        filePath: string;
+        mediaUrl?: string;
         filename: string;
       }>(uploadRes, 'Failed to upload video.');
 
       // 2. Upload Thumbnail if provided
-      let uploadedThumbPath: string | undefined;
+      let uploadedThumbFileId: string | undefined;
       let uploadedThumbFilename: string | undefined;
 
       if (thumbnailFile) {
@@ -153,10 +153,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
         try {
           const thumbData = await parseApiResponse<{
-            filePath: string;
+            fileId: string;
+            mediaUrl?: string;
             filename: string;
           }>(thumbRes, 'Thumbnail upload failed.');
-          uploadedThumbPath = thumbData.filePath;
+          uploadedThumbFileId = thumbData.fileId;
           uploadedThumbFilename = thumbData.filename;
         } catch (thumbErr: any) {
           if (import.meta.env?.DEV) {
@@ -178,12 +179,12 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          videoPath: uploadData.filePath,
+          videoFileId: uploadData.fileId,
           videoFilename: uploadData.filename,
           videoTitle: videoTitle || uploadData.filename,
           videoDescription,
           videoTags: parsedTags.length > 0 ? parsedTags : undefined,
-          thumbnailPath: uploadedThumbPath,
+          thumbnailFileId: uploadedThumbFileId,
           thumbnailFilename: uploadedThumbFilename,
           scanMode,
           parentScanId,

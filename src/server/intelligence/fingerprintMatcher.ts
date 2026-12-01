@@ -5,7 +5,7 @@ import {
   StoredAudioSignature,
   StoredVisualSignature,
 } from '../../types';
-import { verifyFingerprintPayloadIntegrity } from '../services/intelligenceRepositoryService';
+import { verifyFingerprintPayloadIntegrity } from './fingerprintIntegrity';
 
 export type FingerprintVerificationStatus =
   | 'BYTE_IDENTICAL'

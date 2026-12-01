@@ -1271,9 +1271,21 @@ export async function runPhase2AIntelligenceFoundationTests() {
         'API sanitization preserves safe relative /uploads URLs'
       );
 
-      // Phase 6: Complete API Path Redaction Audit across scan, report, comparison, fingerprint, history, and channel routes
+      // Phase 6: Complete API Path Redaction Audit (including space-containing paths) across scan, report, comparison, fingerprint, history, and channel routes
+      const sensitivePathSpaceEvidence: EvidenceItem = {
+        ...evItemsA[0],
+        id: `ev_api_path_spaces_${Date.now()}`,
+        scanId: apiScan.id,
+        details:
+          'Read "/home/john doe/private workspace/uploads/video clip.mp4" and C:\\Users\\John Doe\\Videos\\my clip.mp4 (keep /uploads/proxy_ok.mp4 and https://example.com/home/test).',
+        limitations:
+          'Temp frame at /private/var/folders/xx/yy zz/T/tmp frame.jpg or file:///Users/John Doe/Movies/edit 1.mp4 failed; /api/scans/123 stays visible.',
+      };
+      await activeStorage.evidence.saveEvidence(apiScan.id, [sensitivePathSpaceEvidence], { systemBypass: true });
+
       const sensitiveScanReport = makeRichTestReport({ scanId: apiScan.id, includeIssue: true });
-      sensitiveScanReport.riskSummary = 'Checked /app/applet/uploads/api.mp4 and /var/tmp/worker/out.log cleanly.';
+      sensitiveScanReport.riskSummary =
+        'Checked /app/applet/uploads/api.mp4, /Users/John Doe/Movies/edit 1.mp4, and /var/tmp/worker folder/out log.txt cleanly.';
       sensitiveScanReport.detectors = {
         ...sensitiveScanReport.detectors,
         video_ocr: {
@@ -1281,7 +1293,7 @@ export async function runPhase2AIntelligenceFoundationTests() {
           version: '1.0.0',
           status: 'ANALYSIS_UNAVAILABLE',
           executionDurationMs: 12,
-          failureReason: 'Failed opening /tmp/ocr_frames/scan_x/frame_01.png',
+          failureReason: 'Failed opening /private/var/folders/xx/yy zz/T/tmp frame.jpg and \\\\nas-01\\Shared Folder\\clip 1.png',
           provenance: {
             detectorName: 'full_video_ocr_adapter',
             sourceFile: '/home/runner/workspace/src/server/pipeline/videoProcessor.ts',
@@ -1293,8 +1305,8 @@ export async function runPhase2AIntelligenceFoundationTests() {
         apiScan.id,
         {
           proxyPath: '/app/applet/uploads/proxies/proxy_api.mp4',
-          thumbnailPath: '/Users/dev/secret/thumb.jpg',
-          error: 'Transient warning at /var/folders/tmp/work.mov',
+          thumbnailPath: 'D:\\Work Folder\\Client Assets\\thumb image.jpg',
+          error: 'Transient warning at /var/tmp/my folder/frame 01.png',
         },
         { systemBypass: true }
       );
@@ -1308,11 +1320,11 @@ export async function runPhase2AIntelligenceFoundationTests() {
           revisedSignalsCount: 1,
           signalsDelta: 0,
           resolvedIssues: [],
-          remainingIssues: ['Issue reading /app/applet/uploads/api.mp4'],
+          remainingIssues: ['Issue reading /home/john doe/private workspace/uploads/video clip.mp4'],
           newIssues: [],
-          notVerifiedIssues: ['Skipped check on C:\\Users\\admin\\video.mp4'],
+          notVerifiedIssues: ['Skipped check on C:\\Users\\John Doe\\Videos\\my clip.mp4'],
           improvements: [],
-          comparisonSummary: 'Compared /tmp/baseline.mp4 against /tmp/revised.mp4',
+          comparisonSummary: 'Compared /tmp/baseline cut.mp4 against file:///Users/John Doe/Movies/edit 1.mp4',
           originalRatios: { originalContribution: 50, reusedContent: 20 },
           revisedRatios: { originalContribution: 50, reusedContent: 20 },
         },
@@ -1321,26 +1333,37 @@ export async function runPhase2AIntelligenceFoundationTests() {
       await activeStorage.channelProfiles.saveProfile(ownerUser.id, {
         channelTopic: 'Tech',
         contentType: 'commentary',
-        productionWorkflow: 'Edited in /Users/creator/Desktop/project',
+        productionWorkflow: 'Edited in /Users/John Doe/Movies/My Project Folder',
         thirdPartyFootageUsage: 'fair_use_commentary',
         originalVoiceNarration: 'always',
         aiAssistedContent: false,
-        typicalSources: '/home/creator/assets',
+        typicalSources: 'D:\\Work Folder\\Client Assets',
       });
 
       const assertNoHostPaths = (payload: unknown, endpointLabel: string) => {
-        const serialized = JSON.stringify(payload);
+        const serialized = JSON.stringify(payload).replace(/https:\/\/example\.com\/home\/test/g, '[BENIGN_URL]');
         for (const forbidden of [
           '/app/applet',
           '/tmp/',
           '/var/',
+          '/private/var',
           '/Users/',
           '/home/',
           'C:\\Users',
+          'D:\\Work Folder',
+          'nas-01',
+          'file:///',
+          'john doe',
+          'John Doe',
+          'video clip.mp4',
+          'my clip.mp4',
+          'tmp frame.jpg',
+          'edit 1.mp4',
+          'thumb image.jpg',
         ]) {
           assert(
             !serialized.includes(forbidden),
-            `${endpointLabel} must redact sensitive path fragment "${forbidden}" (got ${serialized.slice(0, 300)})`
+            `${endpointLabel} must redact sensitive path fragment "${forbidden}" (got ${serialized.slice(0, 400)})`
           );
         }
       };
@@ -1349,10 +1372,12 @@ export async function runPhase2AIntelligenceFoundationTests() {
         '/api/scans',
         `/api/scans/${apiScan.id}`,
         `/api/scans/${apiScan.id}/report`,
+        `/api/scans/${apiScan.id}/evidence`,
         `/api/scans/${apiScan.id}/comparison`,
         `/api/scans/${apiScan.id}/fingerprints`,
         `/api/scans/${apiScan.id}/detection-history`,
         '/api/detection-history',
+        '/api/evidence?scanId=' + apiScan.id,
         '/api/channel/profile',
         '/api/channel/patterns',
         '/api/channel/intelligence',
@@ -1364,6 +1389,12 @@ export async function runPhase2AIntelligenceFoundationTests() {
         assert(resp.status === 200, `GET ${ep} returns 200 (got ${resp.status})`);
         const json = await resp.json();
         assertNoHostPaths(json, `GET ${ep}`);
+        if (ep.includes('/evidence')) {
+          const serializedEv = JSON.stringify(json);
+          assert(serializedEv.includes('/uploads/proxy_ok.mp4'), `${ep} preserves /uploads/proxy_ok.mp4`);
+          assert(serializedEv.includes('https://example.com/home/test'), `${ep} preserves https://example.com/home/test`);
+          assert(serializedEv.includes('/api/scans/123'), `${ep} preserves /api/scans/123`);
+        }
       }
 
       // Verify API sanitization never mutated underlying stored database records
@@ -1719,6 +1750,111 @@ export async function runPhase2AIntelligenceFoundationTests() {
 
     await p2bRepo.close();
     console.log('  ✅ Phase 2B Evidence Integrity, API Sanitization & OCR Honesty verified.');
+
+    // -------------------------------------------------------------------------
+    // 9. Targeted Space-Path Redaction Unit Tests & Module Acyclicity Check
+    // -------------------------------------------------------------------------
+    console.log('\n[9. Space-Containing Path Redaction & Circular Dependency Elimination]');
+    const {
+      redactHostFilesystemPaths,
+      sanitizeErrorMessageForApi,
+      sanitizeScanForApi,
+    } = await import('../src/server/services/intelligenceRepositoryService');
+
+    const redactionSamples: Array<{ input: string; forbidden: string[]; mustKeep: string[] }> = [
+      {
+        input: 'Error opening C:\\Users\\John Doe\\Videos\\my clip.mp4 during decode',
+        forbidden: ['John Doe', 'my clip.mp4', 'C:\\Users'],
+        mustKeep: ['Error opening', '[REDACTED_PATH]', 'during decode'],
+      },
+      {
+        input: 'Saved frame to /home/john doe/private workspace/uploads/video clip.mp4 cleanly',
+        forbidden: ['/home/john doe', 'private workspace', 'video clip.mp4'],
+        mustKeep: ['Saved frame to', '[REDACTED_PATH]', 'cleanly'],
+      },
+      {
+        input: 'Source /Users/John Doe/Movies/edit 1.mp4 matched /uploads/proxy_ok.mp4 via https://example.com/home/test',
+        forbidden: ['/Users/John Doe', 'edit 1.mp4'],
+        mustKeep: ['/uploads/proxy_ok.mp4', 'https://example.com/home/test'],
+      },
+      {
+        input: 'Scratch /private/var/folders/xx/yy zz/T/tmp frame.jpg and "/var/tmp/my folder/frame 01.png" failed',
+        forbidden: ['/private/var', 'yy zz', 'tmp frame.jpg', '/var/tmp', 'my folder', 'frame 01.png'],
+        mustKeep: ['Scratch', '[REDACTED_PATH]', 'failed'],
+      },
+      {
+        input: 'Read file:///Users/John Doe/Movies/final cut.mp4 or D:\\Work Folder\\Client Assets\\thumb image.jpg',
+        forbidden: ['file:///', 'John Doe', 'final cut.mp4', 'D:\\Work Folder', 'thumb image.jpg'],
+        mustKeep: ['Read', '[REDACTED_PATH]'],
+      },
+      {
+        input: 'Network share \\\\nas-server\\Team Media\\asset clip.mov unavailable; check /api/scans/scan_123',
+        forbidden: ['nas-server', 'Team Media', 'asset clip.mov'],
+        mustKeep: ['/api/scans/scan_123', '[REDACTED_PATH]'],
+      },
+      {
+        input: 'Normal explanatory text with dates 2026/06/01 and fractions 1/2 stays untouched.',
+        forbidden: ['[REDACTED_PATH]'],
+        mustKeep: ['Normal explanatory text with dates 2026/06/01 and fractions 1/2 stays untouched.'],
+      },
+    ];
+
+    for (const sample of redactionSamples) {
+      const out = redactHostFilesystemPaths(sample.input) || '';
+      for (const bad of sample.forbidden) {
+        assert(!out.includes(bad), `redactHostFilesystemPaths leaked "${bad}" in: ${out}`);
+      }
+      for (const keep of sample.mustKeep) {
+        assert(out.includes(keep), `redactHostFilesystemPaths lost "${keep}" in: ${out}`);
+      }
+    }
+
+    const sanitizedErr = sanitizeErrorMessageForApi(
+      'FFmpeg failed on "/home/john doe/my dir/clip 1.mp4"',
+      'Fallback error'
+    );
+    assert(
+      !sanitizedErr.includes('/home/john doe') && !sanitizedErr.includes('clip 1.mp4') && sanitizedErr.includes('[REDACTED_PATH]'),
+      'sanitizeErrorMessageForApi redacts space-containing error paths'
+    );
+
+    const sanitizedWinScan = sanitizeScanForApi({
+      id: 'scan_win_space',
+      userId: 'u_test',
+      videoTitle: 'Win path test',
+      videoFilename: 'clip.mp4',
+      videoPath: 'C:\\Users\\John Doe\\Videos\\my clip.mp4',
+      thumbnailPath: '/Users/John Doe/Pictures/my thumb.jpg',
+      proxyPath: '/uploads/proxy_safe_id.mp4',
+      scanMode: 'standard',
+      status: 'COMPLETED',
+      currentStage: 'Risk report',
+      completedStages: ['Upload'],
+      creditsUsed: 1,
+      createdAt: new Date().toISOString(),
+    });
+    assert(sanitizedWinScan.videoPath === '[REDACTED_PATH]', 'sanitizeScanForApi redacts Windows path with spaces');
+    assert(sanitizedWinScan.thumbnailPath === '[REDACTED_PATH]', 'sanitizeScanForApi redacts macOS path with spaces');
+    assert(sanitizedWinScan.proxyPath === '/uploads/proxy_safe_id.mp4', 'sanitizeScanForApi keeps safe /uploads/ proxy URL');
+
+    // Static & Runtime Acyclicity Check: fingerprintMatcher -> fingerprintIntegrity (never intelligenceRepositoryService or policyIntelligence)
+    const matcherSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/intelligence/fingerprintMatcher.ts'), 'utf8');
+    const integritySrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/intelligence/fingerprintIntegrity.ts'), 'utf8');
+    const policySrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/intelligence/policyIntelligence.ts'), 'utf8');
+    const repoServiceSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/server/services/intelligenceRepositoryService.ts'), 'utf8');
+
+    assert(!matcherSrc.includes('intelligenceRepositoryService'), 'fingerprintMatcher must NOT import intelligenceRepositoryService');
+    assert(!matcherSrc.includes('policyIntelligence'), 'fingerprintMatcher must NOT import policyIntelligence');
+    assert(!integritySrc.includes('intelligenceRepositoryService'), 'fingerprintIntegrity must NOT import intelligenceRepositoryService');
+    assert(!integritySrc.includes('policyIntelligence'), 'fingerprintIntegrity must NOT import policyIntelligence');
+    assert(!integritySrc.includes('fingerprintMatcher'), 'fingerprintIntegrity must NOT import fingerprintMatcher');
+    assert(!policySrc.includes('intelligenceRepositoryService'), 'policyIntelligence must NOT import intelligenceRepositoryService');
+    assert(repoServiceSrc.includes("../intelligence/fingerprintIntegrity"), 'intelligenceRepositoryService consumes fingerprintIntegrity');
+
+    const { verifyFingerprintPayloadIntegrity: matcherVerify } = await import('../src/server/intelligence/fingerprintIntegrity');
+    const { verifyFingerprintPayloadIntegrity: repoVerify } = await import('../src/server/services/intelligenceRepositoryService');
+    assert(matcherVerify === repoVerify, 'Shared integrity helper is identical across direct and re-exported modules');
+    console.log('  ✅ Space-path redaction and module acyclicity verified.');
 
     console.log('======================================================');
     console.log(`TEST SUITE 32 COMPLETE: All Phase 2A & 2B assertions passed! (DB=${testDbResolution.resolvedPath})`);

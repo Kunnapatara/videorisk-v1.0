@@ -932,7 +932,10 @@ export async function runComprehensiveDefectAndPipelineTests() {
 
       assert(uploadRes.status === 200, '7.2 Initial media uploaded via HTTP POST /uploads (200 OK)');
       const uploadData = await uploadRes.json();
-      assert(uploadData.filePath && fs.existsSync(uploadData.filePath), '7.2 Uploaded media file stored securely');
+      assert(uploadData.filePath === undefined && !JSON.stringify(uploadData).includes(process.cwd()), '7.2 Upload API omits host filesystem filePath');
+      assert(uploadData.fileId && uploadData.mediaUrl === `/uploads/${uploadData.fileId}`, '7.2 Upload API returns opaque fileId and safe mediaUrl');
+      const storedUpload = await storage.uploads.getUpload(uploadData.fileId);
+      assert(Boolean(storedUpload?.filePath && fs.existsSync(storedUpload.filePath)), '7.2 Uploaded media file stored securely');
 
       const createRes = await fetch(`${baseUrl}/scans`, {
         method: 'POST',
@@ -941,7 +944,7 @@ export async function runComprehensiveDefectAndPipelineTests() {
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
-          videoPath: uploadData.filePath,
+          videoFileId: uploadData.fileId,
           videoFilename: uploadData.filename,
           videoTitle: 'Initial Video with Repetition',
           videoDescription: 'Initial description',

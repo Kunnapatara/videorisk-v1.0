@@ -10,7 +10,6 @@ import {
   EvidenceIntegrityStatus,
   EvidenceItem,
   FingerprintInput,
-  FingerprintIntegrityStatus,
   FingerprintRecord,
   MediaMetadata,
   PersistedEvidenceRecord,
@@ -23,42 +22,27 @@ import {
 import { AudioAnalysisResult } from '../pipeline/audioProcessor';
 import { VideoAnalysisResult } from '../pipeline/videoProcessor';
 import { policyIntelligenceEngine } from '../intelligence/policyIntelligence';
+import {
+  SUPPORTED_FINGERPRINT_ALGO_VERSIONS,
+  FingerprintIntegrityEvaluation,
+  computeCanonicalFingerprintHash,
+  computeSha256Hex,
+  normalizeNumericForCanonical,
+  stableSerialize,
+  verifyFingerprintPayloadIntegrity,
+} from '../intelligence/fingerprintIntegrity';
+
+export {
+  SUPPORTED_FINGERPRINT_ALGO_VERSIONS,
+  computeCanonicalFingerprintHash,
+  computeSha256Hex,
+  stableSerialize,
+  verifyFingerprintPayloadIntegrity,
+};
+export type { FingerprintIntegrityEvaluation };
 
 export const PIPELINE_DETECTION_PROCESSING_VERSION = '2a.1.0';
 export const EVIDENCE_INTEGRITY_HASH_VERSION = 2;
-
-function normalizeNumericForCanonical(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  return Object.is(value, -0) ? 0 : value;
-}
-
-export function stableSerialize(value: unknown): string {
-  if (value === null || value === undefined) {
-    return 'null';
-  }
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) return 'null';
-    return JSON.stringify(Object.is(value, -0) ? 0 : value);
-  }
-  if (typeof value !== 'object') {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => (item === undefined ? 'null' : stableSerialize(item))).join(',')}]`;
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj)
-    .filter((k) => obj[k] !== undefined)
-    .sort();
-  return `{${keys
-    .map((k) => `${JSON.stringify(k)}:${stableSerialize(obj[k])}`)
-    .join(',')}}`;
-}
-
-export function computeSha256Hex(value: unknown): string {
-  const serialized = typeof value === 'string' ? value : stableSerialize(value);
-  return crypto.createHash('sha256').update(serialized, 'utf8').digest('hex');
-}
 
 export function computeEvidenceIntegritySha256V1(item: EvidenceItem): string {
   const canonicalPayload = {
@@ -277,16 +261,205 @@ export function verifyEvidenceIntegrity(record: PersistedEvidenceRecord): boolea
   return evaluateEvidenceIntegrity(record).integrityVerified;
 }
 
+const HOST_POSIX_ROOT_NAMES =
+  'app|var|tmp|home|Users|root|etc|usr|opt|srv|private|mnt|data|workspace|Volumes|media|Library|Applications';
+
+const HOST_ROOT_REGEX = new RegExp(
+  `file:\\/\\/\\/?|\\\\\\\\[A-Za-z0-9_.-]+\\\\|(?:^|[\\s"'(=:,\\[{<])[A-Za-z]:[\\\\\\/]|(?:^|[\\s"'(=:,\\[{<])\\/(?:${HOST_POSIX_ROOT_NAMES})(?=\\/)`,
+  'g'
+);
+
+const EMBEDDED_NEXT_PATH_OR_URL_REGEX = new RegExp(
+  `\\s+(?:https?:\\/\\/|file:\\/\\/|[A-Za-z]:[\\\\\\/]|\\\\\\\\|\\/(?:uploads|api|${HOST_POSIX_ROOT_NAMES})\\/)`
+);
+
+const EXTENSION_BEFORE_NEXT_PATH_REGEX =
+  /(\.(?:[A-Za-z][A-Za-z0-9]{0,7}|3gp|7z))(?=\s+(?:and|or|to|from|keep|via|with|using|matched|against|into|in|at|on|for|by)\s+(?:\/|[A-Za-z0-9_.-]+\/)|\s+\/)/i;
+
+const TAIL_FILENAME_WITH_EXT_REGEX =
+  /^(.*?\.(?:[A-Za-z][A-Za-z0-9]{0,7}|3gp|7z)(?:\.(?:[A-Za-z][A-Za-z0-9]{0,7}|3gp|7z))*)(?=$|\s|[)\]}:,;!?])/;
+
+const NO_EXT_TRAILING_PROSE_REGEX =
+  /\s+(?:is|are|was|were|has|have|had|can|could|will|would|may|might|must|failed|succeeded|errored|crashed|matched|missing|unavailable|not|cleanly|properly|unexpectedly|during|after|before|while|when|because|since|using|against|with|via|and|or)\b.*$/i;
+
+const PATH_LIKE_FIELD_KEYS = new Set([
+  'videoPath',
+  'thumbnailPath',
+  'proxyPath',
+  'tempFramesDir',
+  'filePath',
+  'assetLocation',
+  'frameThumbnailUrl',
+  'sourcePath',
+  'originalPath',
+  'revisedPath',
+]);
+
+function hasPathTraversal(p: string): boolean {
+  return /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(p);
+}
+
+function isSafeWebOrApiPath(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (/^https?:\/\//i.test(trimmed)) return true;
+  if (/^\/(?:uploads|api)\//.test(trimmed) && !hasPathTraversal(trimmed)) return true;
+  return false;
+}
+
+function sanitizeMediaLocationField(value?: string): string | undefined {
+  if (value === undefined || value === null) return value;
+  const trimmed = value.trim();
+  if (!trimmed) return value;
+  if (isSafeWebOrApiPath(trimmed)) {
+    return trimmed;
+  }
+  if (/^(?:\/|[A-Za-z]:[\\/]|\\\\|file:\/\/)/i.test(trimmed)) {
+    return '[REDACTED_PATH]';
+  }
+  const redacted = redactHostFilesystemPaths(trimmed);
+  return redacted ?? trimmed;
+}
+
+function findUnquotedPathEnd(value: string, rootStart: number, rootPrefixLen: number): number {
+  let hardStop = rootStart;
+  while (hardStop < value.length) {
+    const ch = value[hardStop];
+    if (
+      ch === '\r' ||
+      ch === '\n' ||
+      ch === '<' ||
+      ch === '>' ||
+      ch === ';' ||
+      ch === ',' ||
+      ch === '"' ||
+      ch === "'" ||
+      ch === '`' ||
+      ch === ')' ||
+      ch === ']'
+    ) {
+      break;
+    }
+    if (ch === '(') {
+      const rest = value.slice(hardStop);
+      const shortParenMatch = rest.match(/^\([^/\\\r\n]{1,16}\)/);
+      if (shortParenMatch) {
+        hardStop += shortParenMatch[0].length;
+        continue;
+      }
+      break;
+    }
+    if (ch === '[') {
+      const rest = value.slice(hardStop);
+      const shortBracketMatch = rest.match(/^\[[^/\\\r\n]{1,16}\]/);
+      if (shortBracketMatch) {
+        hardStop += shortBracketMatch[0].length;
+        continue;
+      }
+      break;
+    }
+    hardStop++;
+  }
+
+  let slice = value.slice(rootStart, hardStop);
+
+  // Stop before another embedded URL or host path after whitespace
+  const afterRootSearchStart = Math.min(slice.length, Math.max(1, rootPrefixLen));
+  const nextTriggerRel = slice.slice(afterRootSearchStart).search(EMBEDDED_NEXT_PATH_OR_URL_REGEX);
+  if (nextTriggerRel >= 0) {
+    slice = slice.slice(0, afterRootSearchStart + nextTriggerRel);
+  }
+
+  // Stop if a file extension is followed by prose connector and a relative/public path (e.g. ".mp4 and /uploads/...")
+  const extConnectorMatch = EXTENSION_BEFORE_NEXT_PATH_REGEX.exec(slice);
+  if (extConnectorMatch && typeof extConnectorMatch.index === 'number') {
+    slice = slice.slice(0, extConnectorMatch.index + extConnectorMatch[1].length);
+  }
+
+  const lastSep = Math.max(slice.lastIndexOf('/'), slice.lastIndexOf('\\'));
+  if (lastSep >= 0) {
+    const head = slice.slice(0, lastSep + 1);
+    let tail = slice.slice(lastSep + 1);
+    if (tail.length > 0) {
+      const extMatch = TAIL_FILENAME_WITH_EXT_REGEX.exec(tail);
+      if (extMatch) {
+        tail = extMatch[1];
+      } else {
+        tail = tail.replace(NO_EXT_TRAILING_PROSE_REGEX, '');
+        tail = tail.replace(/[:.!?\s]+$/g, '');
+      }
+      slice = head + tail;
+    }
+  } else {
+    slice = slice.replace(/[:.!?\s]+$/g, '');
+  }
+
+  return rootStart + Math.max(slice.length, Math.min(rootPrefixLen, hardStop - rootStart));
+}
+
 export function redactHostFilesystemPaths(value?: string): string | undefined {
-  if (typeof value !== 'string') return value;
-  // Preserve safe web/API paths like /uploads/<fileId>, /api/..., http(s)://... while redacting OS directories
-  return value
-    .replace(/file:\/\/[^\s"'()<>]+/gi, '[REDACTED_PATH]')
-    .replace(/[A-Za-z]:\\[^\s"'()<>]+/g, '[REDACTED_PATH]')
-    .replace(
-      /(^|[\s"'(=:,\[])(\/(?:app|var|tmp|home|Users|root|etc|usr|opt|srv|private|mnt|data|workspace)(?:\/[^\s"'()<>\]\\,;]+)+\/?)/g,
-      (_match, prefix: string) => `${prefix}[REDACTED_PATH]`
-    );
+  if (typeof value !== 'string' || !value) return value;
+
+  HOST_ROOT_REGEX.lastIndex = 0;
+  let result = '';
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = HOST_ROOT_REGEX.exec(value)) !== null) {
+    const rawMatch = match[0];
+    const hasLeadingDelimiter =
+      !rawMatch.startsWith('/') &&
+      !/^file:/i.test(rawMatch) &&
+      !/^[A-Za-z]:/.test(rawMatch) &&
+      !rawMatch.startsWith('\\\\');
+    const prefixLen = hasLeadingDelimiter ? 1 : 0;
+    const rootStart = match.index + prefixLen;
+
+    if (rootStart < cursor) {
+      continue;
+    }
+
+    // Do not redact inside http(s):// URLs
+    let tokenStart = rootStart;
+    while (tokenStart > 0 && !/[\s"'()<>[\],;]/.test(value[tokenStart - 1])) {
+      tokenStart--;
+    }
+    const precedingToken = value.slice(tokenStart, rootStart);
+    if (/^https?:\/\//i.test(precedingToken)) {
+      continue;
+    }
+
+    const rootPrefixLen = rawMatch.length - prefixLen;
+    let pathEnd: number | null = null;
+
+    // If immediately preceded by a matching quote, check for clean quoted path
+    const prevChar = rootStart > 0 ? value[rootStart - 1] : '';
+    if (prevChar === '"' || prevChar === "'" || prevChar === '`') {
+      const closeIdx = value.indexOf(prevChar, rootStart + rootPrefixLen);
+      if (closeIdx > rootStart) {
+        const quotedContent = value.slice(rootStart, closeIdx);
+        const hasLineBreak = /[\r\n]/.test(quotedContent);
+        const hasEmbeddedTrigger = EMBEDDED_NEXT_PATH_OR_URL_REGEX.test(
+          quotedContent.slice(rootPrefixLen)
+        );
+        const hasExtThenProse = /\.(?:[A-Za-z][A-Za-z0-9]{0,7}|3gp|7z)\s+/i.test(quotedContent);
+        if (!hasLineBreak && !hasEmbeddedTrigger && !hasExtThenProse) {
+          pathEnd = closeIdx;
+        }
+      }
+    }
+
+    if (pathEnd === null) {
+      pathEnd = findUnquotedPathEnd(value, rootStart, rootPrefixLen);
+    }
+
+    result += value.slice(cursor, rootStart) + '[REDACTED_PATH]';
+    cursor = pathEnd;
+    HOST_ROOT_REGEX.lastIndex = Math.max(HOST_ROOT_REGEX.lastIndex, cursor);
+  }
+
+  if (cursor === 0) return value;
+  return result + value.slice(cursor);
 }
 
 export function redactHostPathsRecursive<T>(value: T): T {
@@ -303,7 +476,11 @@ export function redactHostPathsRecursive<T>(value: T): T {
   const source = value as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(source)) {
-    out[k] = redactHostPathsRecursive(v);
+    if (PATH_LIKE_FIELD_KEYS.has(k) && typeof v === 'string') {
+      out[k] = sanitizeMediaLocationField(v) ?? v;
+    } else {
+      out[k] = redactHostPathsRecursive(v);
+    }
   }
   return out as T;
 }
@@ -318,26 +495,15 @@ export function sanitizeErrorMessageForApi(message: unknown, fallback: string): 
 export function sanitizeEvidenceRecordForApi(record: PersistedEvidenceRecord): PersistedEvidenceRecord {
   // Always compute integrity on the authoritative stored record BEFORE path redaction
   const integrity = evaluateEvidenceIntegrity(record);
+  const base = redactHostPathsRecursive(record);
 
   const sanitizedAssetLocation =
-    record.assetLocation &&
-    (/^\/(?:uploads|api)\//.test(record.assetLocation.trim()) || /^https?:\/\//i.test(record.assetLocation.trim()))
-      ? record.assetLocation
-      : record.assetLocation
-        ? redactHostFilesystemPaths(record.assetLocation)
-        : undefined;
-
+    record.assetLocation !== undefined ? sanitizeMediaLocationField(record.assetLocation) : undefined;
   const sanitizedThumbUrl =
-    record.frameThumbnailUrl &&
-    (/^\/(?:uploads|api)\//.test(record.frameThumbnailUrl.trim()) ||
-      /^https?:\/\//i.test(record.frameThumbnailUrl.trim()))
-      ? record.frameThumbnailUrl
-      : record.frameThumbnailUrl
-        ? redactHostFilesystemPaths(record.frameThumbnailUrl)
-        : undefined;
+    record.frameThumbnailUrl !== undefined ? sanitizeMediaLocationField(record.frameThumbnailUrl) : undefined;
 
   return {
-    ...record,
+    ...base,
     assetLocation: sanitizedAssetLocation,
     frameThumbnailUrl: sanitizedThumbUrl,
     label: redactHostFilesystemPaths(record.label) || record.label,
@@ -362,21 +528,7 @@ export function sanitizeEvidenceRecordForApi(record: PersistedEvidenceRecord): P
 }
 
 function sanitizeScanMediaPathField(value?: string): string | undefined {
-  if (value === undefined || value === null) return value;
-  const trimmed = value.trim();
-  if (!trimmed) return value;
-  if (/^\/(?:uploads|api)\//.test(trimmed) || /^https?:\/\//i.test(trimmed)) {
-    return trimmed;
-  }
-  const redacted = redactHostFilesystemPaths(trimmed);
-  if (redacted && redacted !== trimmed) {
-    return redacted;
-  }
-  // Any bare host OS absolute path or drive path that didn't match allowlist prefixes
-  if (/^(?:\/|[A-Za-z]:\\)/.test(trimmed)) {
-    return '[REDACTED_PATH]';
-  }
-  return trimmed;
+  return sanitizeMediaLocationField(value);
 }
 
 export function sanitizeScanForApi(scan: ScanJob): ScanJob {
@@ -440,271 +592,6 @@ export function deriveEvidenceStage(item: EvidenceItem): string {
   return 'Visual evidence';
 }
 
-const SUPPORTED_FINGERPRINT_ALGO_VERSIONS: Record<
-  FingerprintRecord['fingerprintType'],
-  { algorithms: Set<string>; versions: Set<string> }
-> = {
-  media_sha256: {
-    algorithms: new Set(['sha256_container_digest']),
-    versions: new Set(['1.0.0']),
-  },
-  visual_dhash_sequence: {
-    algorithms: new Set(['perceptual_hash_comparator', 'perceptual_hash_dhash_ncc']),
-    versions: new Set(['1.0.0']),
-  },
-  audio_spectral_sequence: {
-    algorithms: new Set(['subband_spectral_audio_fingerprint']),
-    versions: new Set(['1.0.0', '1.1.0']),
-  },
-};
-
-const CANONICAL_VISUAL_SIG_KEYS = new Set([
-  'timestamp',
-  'hGrad',
-  'vGrad',
-  'meanY',
-  'stdDevY',
-  'meanR',
-  'meanG',
-  'meanB',
-]);
-
-const CANONICAL_AUDIO_SIG_KEYS = new Set([
-  'sec',
-  'duration',
-  'rms',
-  'zcr',
-  'spectralProfile',
-]);
-
-function isCanonicalVisualPayloadItem(item: unknown): item is StoredVisualSignature {
-  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
-  const obj = item as Record<string, unknown>;
-  for (const key of Object.keys(obj)) {
-    if (!CANONICAL_VISUAL_SIG_KEYS.has(key)) return false;
-  }
-  return (
-    typeof obj.timestamp === 'number' &&
-    Number.isFinite(obj.timestamp) &&
-    obj.timestamp >= 0 &&
-    typeof obj.hGrad === 'string' &&
-    /^[a-f0-9]{4,}$/i.test(obj.hGrad) &&
-    typeof obj.vGrad === 'string' &&
-    /^[a-f0-9]{4,}$/i.test(obj.vGrad) &&
-    typeof obj.meanY === 'number' &&
-    Number.isFinite(obj.meanY) &&
-    typeof obj.stdDevY === 'number' &&
-    Number.isFinite(obj.stdDevY) &&
-    obj.stdDevY >= 0 &&
-    typeof obj.meanR === 'number' &&
-    Number.isFinite(obj.meanR) &&
-    typeof obj.meanG === 'number' &&
-    Number.isFinite(obj.meanG) &&
-    typeof obj.meanB === 'number' &&
-    Number.isFinite(obj.meanB)
-  );
-}
-
-function isCanonicalAudioPayloadItem(item: unknown): item is StoredAudioSignature {
-  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
-  const obj = item as Record<string, unknown>;
-  for (const key of Object.keys(obj)) {
-    if (!CANONICAL_AUDIO_SIG_KEYS.has(key)) return false;
-  }
-  return (
-    typeof obj.sec === 'number' &&
-    Number.isFinite(obj.sec) &&
-    obj.sec >= 0 &&
-    typeof obj.duration === 'number' &&
-    Number.isFinite(obj.duration) &&
-    obj.duration >= 0 &&
-    typeof obj.rms === 'number' &&
-    Number.isFinite(obj.rms) &&
-    obj.rms >= 0 &&
-    typeof obj.zcr === 'number' &&
-    Number.isFinite(obj.zcr) &&
-    obj.zcr >= 0 &&
-    Array.isArray(obj.spectralProfile) &&
-    obj.spectralProfile.length === 16 &&
-    obj.spectralProfile.every((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0)
-  );
-}
-
-export interface FingerprintIntegrityEvaluation {
-  verified: boolean;
-  status: FingerprintIntegrityStatus;
-  reason?: string;
-}
-
-export function computeCanonicalFingerprintHash(
-  record: Pick<FingerprintRecord, 'fingerprintType' | 'algorithm' | 'algorithmVersion' | 'payload'>
-): string | null {
-  if (record.fingerprintType === 'media_sha256') {
-    if (!record.payload || typeof record.payload !== 'object' || Array.isArray(record.payload)) {
-      return null;
-    }
-    const sha = (record.payload as Record<string, unknown>).sha256;
-    if (typeof sha !== 'string' || !/^[a-f0-9]{64}$/i.test(sha.trim())) {
-      return null;
-    }
-    return sha.trim().toLowerCase();
-  }
-
-  if (record.fingerprintType === 'audio_spectral_sequence') {
-    if (!Array.isArray(record.payload) || record.payload.length === 0) return null;
-    return computeSha256Hex({
-      type: 'audio_spectral_sequence',
-      algorithm: record.algorithm,
-      algorithmVersion: record.algorithmVersion,
-      signatures: record.payload,
-    });
-  }
-
-  if (record.fingerprintType === 'visual_dhash_sequence') {
-    if (!Array.isArray(record.payload) || record.payload.length === 0) return null;
-    return computeSha256Hex({
-      type: 'visual_dhash_sequence',
-      algorithm: record.algorithm,
-      algorithmVersion: record.algorithmVersion,
-      signatures: record.payload,
-    });
-  }
-
-  return null;
-}
-
-export function verifyFingerprintPayloadIntegrity(
-  record: Partial<FingerprintRecord> | null | undefined
-): FingerprintIntegrityEvaluation {
-  if (!record) {
-    return {
-      verified: false,
-      status: 'INVALID_PAYLOAD',
-      reason: 'Fingerprint record is missing.',
-    };
-  }
-
-  const storedHash =
-    typeof record.fingerprintHash === 'string' ? record.fingerprintHash.trim().toLowerCase() : '';
-  if (!storedHash) {
-    return {
-      verified: false,
-      status: 'UNVERIFIED_MISSING_HASH',
-      reason: `Fingerprint ${record.fingerprintType || 'unknown'} is missing fingerprintHash.`,
-    };
-  }
-
-  if (!record.fingerprintType) {
-    return {
-      verified: false,
-      status: 'UNSUPPORTED_VERSION',
-      reason: 'Fingerprint type is missing.',
-    };
-  }
-  const fpType = record.fingerprintType;
-  const typeSpec = SUPPORTED_FINGERPRINT_ALGO_VERSIONS[fpType];
-  const algorithm = typeof record.algorithm === 'string' ? record.algorithm.trim() : '';
-  const algorithmVersion =
-    typeof record.algorithmVersion === 'string' ? record.algorithmVersion.trim() : '';
-
-  if (
-    !typeSpec ||
-    !algorithm ||
-    !algorithmVersion ||
-    !typeSpec.algorithms.has(algorithm) ||
-    !typeSpec.versions.has(algorithmVersion)
-  ) {
-    return {
-      verified: false,
-      status: 'UNSUPPORTED_VERSION',
-      reason: `Unsupported fingerprint type/algorithm/version (${fpType} / ${algorithm || 'missing'} v${algorithmVersion || 'missing'}).`,
-    };
-  }
-
-  // Validate payload structure before or alongside hash check
-  const payload = record.payload;
-  if (fpType === 'media_sha256') {
-    if (
-      !payload ||
-      typeof payload !== 'object' ||
-      Array.isArray(payload) ||
-      Object.keys(payload).length !== 1 ||
-      typeof (payload as Record<string, unknown>).sha256 !== 'string' ||
-      !/^[a-f0-9]{64}$/i.test(((payload as Record<string, unknown>).sha256 as string).trim())
-    ) {
-      return {
-        verified: false,
-        status: 'INVALID_PAYLOAD',
-        reason: 'Fingerprint media_sha256 payload is missing, null, or malformed.',
-      };
-    }
-    if (typeof record.signatureCount === 'number' && record.signatureCount !== 1) {
-      return {
-        verified: false,
-        status: 'INVALID_PAYLOAD',
-        reason: `Fingerprint media_sha256 signatureCount (${record.signatureCount}) does not match expected count 1.`,
-      };
-    }
-  } else if (fpType === 'visual_dhash_sequence') {
-    if (!Array.isArray(payload) || payload.length === 0 || !payload.every(isCanonicalVisualPayloadItem)) {
-      return {
-        verified: false,
-        status: 'INVALID_PAYLOAD',
-        reason: 'Fingerprint visual_dhash_sequence payload is missing, empty, or fails canonical schema validation.',
-      };
-    }
-    if (typeof record.signatureCount === 'number' && record.signatureCount !== payload.length) {
-      return {
-        verified: false,
-        status: 'INVALID_PAYLOAD',
-        reason: `Fingerprint visual_dhash_sequence signatureCount (${record.signatureCount}) does not match payload length (${payload.length}).`,
-      };
-    }
-  } else if (fpType === 'audio_spectral_sequence') {
-    if (!Array.isArray(payload) || payload.length === 0 || !payload.every(isCanonicalAudioPayloadItem)) {
-      return {
-        verified: false,
-        status: 'INVALID_PAYLOAD',
-        reason: 'Fingerprint audio_spectral_sequence payload is missing, empty, or fails canonical schema validation.',
-      };
-    }
-    if (typeof record.signatureCount === 'number' && record.signatureCount !== payload.length) {
-      return {
-        verified: false,
-        status: 'INVALID_PAYLOAD',
-        reason: `Fingerprint audio_spectral_sequence signatureCount (${record.signatureCount}) does not match payload length (${payload.length}).`,
-      };
-    }
-  }
-
-  if (!/^[a-f0-9]{64}$/.test(storedHash)) {
-    return {
-      verified: false,
-      status: 'HASH_MISMATCH',
-      reason: `Stored fingerprintHash for ${fpType} is malformed (expected 64-character hex SHA-256).`,
-    };
-  }
-
-  const computedHash = computeCanonicalFingerprintHash({
-    fingerprintType: fpType,
-    algorithm,
-    algorithmVersion,
-    payload,
-  });
-
-  if (!computedHash || computedHash !== storedHash) {
-    return {
-      verified: false,
-      status: 'HASH_MISMATCH',
-      reason: `Fingerprint payload checksum mismatch against stored fingerprintHash for ${record.fingerprintType}.`,
-    };
-  }
-
-  return {
-    verified: true,
-    status: 'VERIFIED',
-  };
-}
 
 export function extractMediaSha256Fingerprint(
   scan: Pick<ScanJob, 'id' | 'userId'>,

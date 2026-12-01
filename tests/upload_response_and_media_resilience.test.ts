@@ -281,8 +281,11 @@ export async function runUploadResponseAndMediaResilienceTests() {
       body: validUploadForm,
     });
     assert.strictEqual(okUploadRes.status, 200);
-    const uploadedMeta = await parseApiResponse<{ filePath: string; filename: string }>(okUploadRes, 'Upload failed.');
-    createdUploadFiles.push(uploadedMeta.filePath);
+    const uploadedMeta = await parseApiResponse<{ fileId: string; mediaUrl: string; filename: string; filePath?: string }>(okUploadRes, 'Upload failed.');
+    assert.strictEqual(uploadedMeta.filePath, undefined, 'POST /uploads must omit host filePath');
+    assert.strictEqual(uploadedMeta.mediaUrl, `/uploads/${uploadedMeta.fileId}`, 'POST /uploads must return safe public mediaUrl');
+    const storedUploadRec = await storage.uploads.getUpload(uploadedMeta.fileId);
+    if (storedUploadRec?.filePath) createdUploadFiles.push(storedUploadRec.filePath);
 
     const lowCreditScanRes = await fetch(`${baseUrl}/scans`, {
       method: 'POST',
@@ -291,7 +294,7 @@ export async function runUploadResponseAndMediaResilienceTests() {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        videoPath: uploadedMeta.filePath,
+        videoFileId: uploadedMeta.fileId,
         videoFilename: uploadedMeta.filename,
         videoTitle: 'Zero Credit Test',
         scanMode: 'standard',
