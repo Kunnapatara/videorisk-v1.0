@@ -54,8 +54,11 @@ jobs:
       - name: Validate environment and plan configuration
         run: npx tsx scripts/validate-env.ts --mode=ci
 
-      - name: Run Master Verification Suites (Suites 1-25)
+      - name: Run Master Verification Suites (Suites 1-32)
         run: npm test
+
+      - name: Run Real-Media Re-scan E2E Verification
+        run: npx tsx tests/rescan_real_media_e2e.test.ts
 
       - name: Run security remediation and production enforcement suite
         run: npm run test:security
