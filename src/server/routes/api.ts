@@ -1005,6 +1005,59 @@ export const requireAuthMiddleware: RequestHandler = async (req, res, next) => {
   }
 };
 
+interface UploadRateLimitConfig {
+  userAction: string;
+  ipAction: string;
+  networkErrorMessage: string;
+  accountErrorMessage: string;
+}
+
+function createUploadRateLimitMiddleware(config: UploadRateLimitConfig): RequestHandler {
+  return async (req, res, next) => {
+    try {
+      const user = (req as any).user;
+      if (!user) {
+        res.status(401).json({ error: 'Unauthorized: A valid active session is required.' });
+        return;
+      }
+
+      const clientIp = getClientIp(req);
+
+      // 1. Authenticated user quota limit (UPLOAD_USER_RATE_LIMIT takes precedence over legacy UPLOAD_RATE_LIMIT)
+      const userLimit = resolveRateLimitInt(process.env.UPLOAD_USER_RATE_LIMIT, process.env.UPLOAD_RATE_LIMIT, 10);
+      const userWindow = resolveRateLimitInt(process.env.UPLOAD_USER_RATE_WINDOW, process.env.UPLOAD_RATE_WINDOW, 600); // 10 minutes
+      const userKey = `user_${user.id}`;
+
+      // 2. Separate IP quota limit (prevents multi-account abuse from the same IP)
+      const ipLimit = resolveRateLimitInt(process.env.UPLOAD_IP_RATE_LIMIT, undefined, 20);
+      const ipWindow = resolveRateLimitInt(process.env.UPLOAD_IP_RATE_WINDOW, undefined, 600); // 10 minutes
+      const ipKey = `ip_${clientIp}`;
+
+      // 3. Atomically check and consume both quotas together:
+      // If either quota is exhausted, NEITHER quota is consumed.
+      const multiStatus = await storage.rateLimits.consumeRateLimits([
+        { key: userKey, action: config.userAction, limit: userLimit, windowSeconds: userWindow },
+        { key: ipKey, action: config.ipAction, limit: ipLimit, windowSeconds: ipWindow }
+      ]);
+
+      if (!multiStatus.allowed) {
+        res.setHeader('Retry-After', String(multiStatus.retryAfter));
+        const isIpBlocked = multiStatus.rejectedSpec?.action === config.ipAction;
+        res.status(429).json({
+          error: isIpBlocked ? config.networkErrorMessage : config.accountErrorMessage,
+          retryAfter: multiStatus.retryAfter
+        });
+        return;
+      }
+
+      next();
+    } catch (err: any) {
+      console.error('[Upload Rate Limit Error]:', err?.message || err);
+      res.status(500).json({ error: 'Failed to evaluate upload rate limit.' });
+    }
+  };
+}
+
 /**
  * Rate-limiting middleware for video file uploads.
  * Runs AFTER requireAuthMiddleware (ensuring the user is authenticated)
@@ -1015,51 +1068,28 @@ export const requireAuthMiddleware: RequestHandler = async (req, res, next) => {
  * 1. User account quota: Prevents a single authenticated user from flooding storage.
  * 2. Client IP quota: Prevents sybil attacks spanning multiple accounts from the same IP.
  */
-export const uploadRateLimitMiddleware: RequestHandler = async (req, res, next) => {
-  try {
-    const user = (req as any).user;
-    if (!user) {
-      res.status(401).json({ error: 'Unauthorized: A valid active session is required.' });
-      return;
-    }
+export const uploadRateLimitMiddleware: RequestHandler = createUploadRateLimitMiddleware({
+  userAction: 'upload_video',
+  ipAction: 'upload_video_ip',
+  networkErrorMessage: 'Upload rate limit exceeded for your network. Please wait before uploading another video.',
+  accountErrorMessage: 'Upload rate limit exceeded for your account. Please wait before uploading another video.',
+});
 
-    const clientIp = getClientIp(req);
-
-    // 1. Authenticated user quota limit (UPLOAD_USER_RATE_LIMIT takes precedence over legacy UPLOAD_RATE_LIMIT)
-    const userLimit = resolveRateLimitInt(process.env.UPLOAD_USER_RATE_LIMIT, process.env.UPLOAD_RATE_LIMIT, 10);
-    const userWindow = resolveRateLimitInt(process.env.UPLOAD_USER_RATE_WINDOW, process.env.UPLOAD_RATE_WINDOW, 600); // 10 minutes
-    const userKey = `user_${user.id}`;
-
-    // 2. Separate IP quota limit (prevents multi-account abuse from the same IP)
-    const ipLimit = resolveRateLimitInt(process.env.UPLOAD_IP_RATE_LIMIT, undefined, 20);
-    const ipWindow = resolveRateLimitInt(process.env.UPLOAD_IP_RATE_WINDOW, undefined, 600); // 10 minutes
-    const ipKey = `ip_${clientIp}`;
-
-    // 3. Atomically check and consume both quotas together:
-    // If either quota is exhausted, NEITHER quota is consumed.
-    const multiStatus = await storage.rateLimits.consumeRateLimits([
-      { key: userKey, action: 'upload_video', limit: userLimit, windowSeconds: userWindow },
-      { key: ipKey, action: 'upload_video_ip', limit: ipLimit, windowSeconds: ipWindow }
-    ]);
-
-    if (!multiStatus.allowed) {
-      res.setHeader('Retry-After', String(multiStatus.retryAfter));
-      const isIpBlocked = multiStatus.rejectedSpec?.action === 'upload_video_ip';
-      res.status(429).json({ 
-        error: isIpBlocked
-          ? 'Upload rate limit exceeded for your network. Please wait before uploading another video.'
-          : 'Upload rate limit exceeded for your account. Please wait before uploading another video.',
-        retryAfter: multiStatus.retryAfter
-      });
-      return;
-    }
-
-    next();
-  } catch (err: any) {
-    console.error('[Upload Rate Limit Error]:', err?.message || err);
-    res.status(500).json({ error: 'Failed to evaluate upload rate limit.' });
-  }
-};
+/**
+ * Rate-limiting middleware for thumbnail image uploads.
+ * Runs AFTER requireAuthMiddleware (ensuring the user is authenticated)
+ * and BEFORE uploadThumbnailMiddleware (Multer), preventing unauthenticated or
+ * rate-limited requests from writing thumbnail files to the server disk.
+ *
+ * Uses dedicated thumbnail actions so thumbnail uploads do not weaken video upload quotas,
+ * while enforcing both authenticated user and client IP quotas atomically.
+ */
+export const thumbnailUploadRateLimitMiddleware: RequestHandler = createUploadRateLimitMiddleware({
+  userAction: 'upload_thumbnail',
+  ipAction: 'upload_thumbnail_ip',
+  networkErrorMessage: 'Thumbnail upload rate limit exceeded for your network. Please wait before uploading another thumbnail.',
+  accountErrorMessage: 'Thumbnail upload rate limit exceeded for your account. Please wait before uploading another thumbnail.',
+});
 
 /**
  * Pre-upload authorization check for re-scanning.
@@ -2445,7 +2475,13 @@ apiRouter.post(
 });
 
 // 5b. Upload Thumbnail Image (Protected)
-apiRouter.post('/uploads/thumbnail', requireAuthMiddleware, uploadThumbnailMiddleware, async (req: Request, res: Response) => {
+apiRouter.post(
+  '/uploads/thumbnail',
+  requireAuthMiddleware,
+  thumbnailUploadRateLimitMiddleware,
+  uploadThumbnailMiddleware,
+  async (req: Request, res: Response) => {
+  let recordedFileId: string | null = null;
   try {
     const user = await requireAuth(req, res);
     if (!user) {
@@ -2462,7 +2498,10 @@ apiRouter.post('/uploads/thumbnail', requireAuthMiddleware, uploadThumbnailMiddl
     const filePath = req.file.path;
     const fileId = path.basename(filePath);
 
-    // Track thumbnail ownership record
+    // Inspect thumbnail BEFORE recording ownership so failed inspections never leave orphaned upload records
+    const thumbnailMetadata = await thumbnailInspector.inspect(filePath, req.file.originalname);
+
+    // Track thumbnail ownership record only after inspection succeeds
     await storage.uploads.recordUpload({
       fileId,
       userId: user.id,
@@ -2472,8 +2511,7 @@ apiRouter.post('/uploads/thumbnail', requireAuthMiddleware, uploadThumbnailMiddl
       type: 'thumbnail',
       createdAt: new Date().toISOString()
     });
-
-    const thumbnailMetadata = await thumbnailInspector.inspect(filePath, req.file.originalname);
+    recordedFileId = fileId;
 
     res.json({
       fileId,
@@ -2482,10 +2520,17 @@ apiRouter.post('/uploads/thumbnail', requireAuthMiddleware, uploadThumbnailMiddl
       thumbnailMetadata
     });
   } catch (err: any) {
+    if (recordedFileId) {
+      try { await storage.uploads.deleteUpload(recordedFileId); } catch { /* ignore */ }
+    }
     if (req.file && fs.existsSync(req.file.path)) {
       try { fs.unlinkSync(req.file.path); } catch { /* ignore */ }
     }
-    res.status(400).json({ error: sanitizeErrorMessageForApi(err?.message, 'Failed to inspect uploaded thumbnail image.') });
+    const rawMsg = typeof err?.message === 'string' ? err.message : '';
+    const safeMsg = rawMsg && !rawMsg.includes(uploadDir)
+      ? sanitizeErrorMessageForApi(rawMsg, 'Failed to inspect uploaded thumbnail image.')
+      : 'Failed to inspect uploaded thumbnail image.';
+    res.status(400).json({ error: safeMsg });
   }
 });
 

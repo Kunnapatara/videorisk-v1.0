@@ -992,6 +992,266 @@ export async function runRateLimitingAndAbuseProtectionTests() {
     else delete process.env.UPLOAD_IP_RATE_LIMIT;
 
     // ---------------------------------------------------------
+    // 9b. Thumbnail Upload Rate Limiting, Non-Persistence & Cleanup
+    // ---------------------------------------------------------
+    console.log('\n[9b. Thumbnail Upload Rate Limiting, Non-Persistence & Cleanup]');
+
+    const thumbFixturePath = path.resolve(process.cwd(), 'src/server/fixtures/demo/sample_demo_thumbnail.jpg');
+    const validThumbBuffer = fs.readFileSync(thumbFixturePath);
+    const createdThumbFileIds: string[] = [];
+    const createdThumbRateKeys: string[] = [];
+
+    const originalThumbUploadLimit = process.env.UPLOAD_RATE_LIMIT;
+    const originalThumbUploadWindow = process.env.UPLOAD_RATE_WINDOW;
+    const originalThumbUserLimit = process.env.UPLOAD_USER_RATE_LIMIT;
+    const originalThumbUserWindow = process.env.UPLOAD_USER_RATE_WINDOW;
+    const originalThumbIpLimit = process.env.UPLOAD_IP_RATE_LIMIT;
+    const originalThumbIpWindow = process.env.UPLOAD_IP_RATE_WINDOW;
+
+    const sendThumbnailMultipart = async (
+      token: string | null,
+      filename: string,
+      content: Buffer,
+      contentType: string = 'image/jpeg',
+      ip?: string
+    ) => {
+      const boundary = `----WebKitFormBoundary${crypto.randomBytes(8).toString('hex')}`;
+      const header = Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="thumbnail"; filename="${filename}"\r\nContent-Type: ${contentType}\r\n\r\n`
+      );
+      const footer = Buffer.from(`\r\n--${boundary}--\r\n`);
+      const body = Buffer.concat([header, content, footer]);
+
+      const headers: Record<string, string> = {
+        'Content-Type': `multipart/form-data; boundary=${boundary}`
+      };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      if (ip) headers['x-forwarded-for'] = ip;
+
+      return fetch(`${baseUrl}/uploads/thumbnail`, {
+        method: 'POST',
+        headers,
+        body
+      });
+    };
+
+    try {
+      // 9b.1: Unauthenticated thumbnail upload is rejected with 401 BEFORE Multer writes any file
+      const filesBeforeUnauthThumb = getUploadsFileCount();
+      const unauthThumbRes = await sendThumbnailMultipart(null, 'unauth_thumb.jpg', validThumbBuffer);
+      assert(
+        unauthThumbRes.status === 401,
+        'Unauthenticated POST /uploads/thumbnail returns 401 Unauthorized before Multer'
+      );
+      assert(
+        getUploadsFileCount() === filesBeforeUnauthThumb,
+        'Rejected unauthenticated thumbnail upload creates zero files on disk'
+      );
+
+      // Configure tight dual upload quotas for thumbnail testing
+      process.env.UPLOAD_USER_RATE_LIMIT = '2';
+      process.env.UPLOAD_USER_RATE_WINDOW = '60';
+      process.env.UPLOAD_IP_RATE_LIMIT = '2';
+      process.env.UPLOAD_IP_RATE_WINDOW = '60';
+
+      const thumbIpPrefix = `198.51.${Math.floor(Math.random() * 200) + 10}`;
+      const thumbIp1 = `${thumbIpPrefix}.10`;
+      const thumbIp2 = `${thumbIpPrefix}.20`;
+      const thumbIp3 = `${thumbIpPrefix}.30`;
+      const thumbConcurrentIp = `${thumbIpPrefix}.40`;
+      createdThumbRateKeys.push(`ip_${thumbIp1}`, `ip_${thumbIp2}`, `ip_${thumbIp3}`, `ip_${thumbConcurrentIp}`);
+
+      // Register dedicated test users for thumbnail quota tests
+      const registerThumbTestUser = async (tag: string) => {
+        const regRes = await fetch(`${baseUrl}/auth/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-forwarded-for': thumbIp1 },
+          body: JSON.stringify({
+            email: `thumb_${tag}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}@videorisk.com`,
+            password: 'thumbPassword123'
+          })
+        });
+        const regData = await regRes.json();
+        createdThumbRateKeys.push(`user_${regData.user.id}`);
+        return { token: regData.token as string, userId: regData.user.id as string };
+      };
+
+      const thumbUser1 = await registerThumbTestUser('u1');
+      const thumbUser2 = await registerThumbTestUser('u2');
+      const thumbUser3 = await registerThumbTestUser('u3');
+      const thumbConcurrentUser = await registerThumbTestUser('conc');
+
+      // 9b.2: Authenticated thumbnail uploads within quota succeed normally (HTTP 200)
+      const thumbOk1 = await sendThumbnailMultipart(thumbUser1.token, 'thumb1.jpg', validThumbBuffer, 'image/jpeg', thumbIp1);
+      assert(thumbOk1.status === 200, `Authenticated thumbnail upload 1 within quota succeeds (HTTP ${thumbOk1.status})`);
+      const thumbOk1Body = await thumbOk1.json();
+      assert(!!thumbOk1Body.fileId && thumbOk1Body.mediaUrl === `/uploads/${thumbOk1Body.fileId}`, 'Thumbnail upload 1 returns fileId and safe mediaUrl');
+      createdThumbFileIds.push(thumbOk1Body.fileId);
+
+      const thumbOk2 = await sendThumbnailMultipart(thumbUser1.token, 'thumb2.jpg', validThumbBuffer, 'image/jpeg', thumbIp1);
+      assert(thumbOk2.status === 200, `Authenticated thumbnail upload 2 within quota succeeds (HTTP ${thumbOk2.status})`);
+      const thumbOk2Body = await thumbOk2.json();
+      createdThumbFileIds.push(thumbOk2Body.fileId);
+
+      // 9b.3: User quota exhaustion returns HTTP 429, positive Retry-After, and writes zero files to disk
+      const filesBeforeThumbUserBlock = getUploadsFileCount();
+      const thumbUserBlocked = await sendThumbnailMultipart(thumbUser1.token, 'thumb3.jpg', validThumbBuffer, 'image/jpeg', thumbIp1);
+      assert(thumbUserBlocked.status === 429, 'Thumbnail user quota exhaustion returns HTTP 429 Too Many Requests');
+      const retryAfterThumbUser = thumbUserBlocked.headers.get('Retry-After');
+      assert(
+        !!retryAfterThumbUser && parseInt(retryAfterThumbUser, 10) > 0,
+        `Thumbnail user 429 includes positive Retry-After header (${retryAfterThumbUser}s)`
+      );
+      const thumbUserBlockedBody = await thumbUserBlocked.json();
+      assert(
+        typeof thumbUserBlockedBody.error === 'string' && thumbUserBlockedBody.error.toLowerCase().includes('rate limit exceeded'),
+        'Thumbnail user 429 returns safe JSON rate-limit error'
+      );
+      assert(
+        getUploadsFileCount() === filesBeforeThumbUserBlock,
+        `Rejected thumbnail upload on user quota exhaustion creates zero files on disk (count: ${filesBeforeThumbUserBlock})`
+      );
+
+      // 9b.4: IP quota exhaustion blocks a second authenticated user from the exhausted IP without writing to disk
+      const filesBeforeThumbIpBlock = getUploadsFileCount();
+      const thumbIpBlocked = await sendThumbnailMultipart(thumbUser2.token, 'thumb_sybil.jpg', validThumbBuffer, 'image/jpeg', thumbIp1);
+      assert(thumbIpBlocked.status === 429, 'Thumbnail IP quota exhaustion blocks 2nd user from same IP with HTTP 429');
+      const retryAfterThumbIp = thumbIpBlocked.headers.get('Retry-After');
+      assert(
+        !!retryAfterThumbIp && parseInt(retryAfterThumbIp, 10) > 0,
+        `Thumbnail IP 429 includes positive Retry-After header (${retryAfterThumbIp}s)`
+      );
+      const thumbIpBlockedBody = await thumbIpBlocked.json();
+      assert(
+        typeof thumbIpBlockedBody.error === 'string' && thumbIpBlockedBody.error.includes('for your network'),
+        'Thumbnail IP 429 returns network rate-limit error'
+      );
+      assert(
+        getUploadsFileCount() === filesBeforeThumbIpBlock,
+        'Rejected thumbnail upload on IP quota exhaustion creates zero files on disk'
+      );
+
+      // 9b.5: Atomic non-consumption proof for thumbnail uploads
+      // User 2 was rejected by IP quota -> User 2's account quota must still succeed on a clean IP
+      const thumbUser2Clean = await sendThumbnailMultipart(thumbUser2.token, 'thumb_u2_clean.jpg', validThumbBuffer, 'image/jpeg', thumbIp2);
+      assert(
+        thumbUser2Clean.status === 200,
+        `User 2 thumbnail upload succeeds on clean IP after IP-quota rejection (HTTP ${thumbUser2Clean.status})`
+      );
+      const thumbUser2CleanBody = await thumbUser2Clean.json();
+      createdThumbFileIds.push(thumbUser2CleanBody.fileId);
+
+      // User 1 (exhausted user quota) is rejected on fresh IP thumbIp3 -> thumbIp3 quota must NOT be consumed
+      const thumbUser1OnFreshIp = await sendThumbnailMultipart(thumbUser1.token, 'thumb_u1_fresh.jpg', validThumbBuffer, 'image/jpeg', thumbIp3);
+      assert(thumbUser1OnFreshIp.status === 429, 'Exhausted User 1 is blocked on fresh IP by thumbnail user quota');
+
+      const thumbUser3OnFreshIp = await sendThumbnailMultipart(thumbUser3.token, 'thumb_u3_fresh.jpg', validThumbBuffer, 'image/jpeg', thumbIp3);
+      assert(
+        thumbUser3OnFreshIp.status === 200,
+        `User 3 thumbnail upload succeeds on fresh IP after User 1 rejection (HTTP ${thumbUser3OnFreshIp.status})`
+      );
+      const thumbUser3FreshBody = await thumbUser3OnFreshIp.json();
+      createdThumbFileIds.push(thumbUser3FreshBody.fileId);
+
+      // 9b.6: Failed thumbnail inspection must NOT leave an orphaned upload record or file on disk
+      const filesBeforeCorruptThumb = getUploadsFileCount();
+      const uploadsBeforeCorrupt = (await storage.uploads.listUploads?.()) || [];
+      const corruptThumbBuffer = Buffer.from('NOT_A_VALID_JPEG_IMAGE_PAYLOAD');
+      const corruptThumbRes = await sendThumbnailMultipart(
+        thumbUser3.token,
+        'corrupt_thumb.jpg',
+        corruptThumbBuffer,
+        'image/jpeg',
+        thumbIp3
+      );
+      assert(corruptThumbRes.status === 400, `Corrupted thumbnail fails inspection with HTTP 400 (got ${corruptThumbRes.status})`);
+      assert(
+        getUploadsFileCount() === filesBeforeCorruptThumb,
+        'Failed thumbnail inspection leaves zero orphaned files on disk'
+      );
+      const uploadsAfterCorrupt = (await storage.uploads.listUploads?.()) || [];
+      const orphanedThumbRecords = uploadsAfterCorrupt.filter(
+        u => u.userId === thumbUser3.userId && !uploadsBeforeCorrupt.some(prev => prev.fileId === u.fileId)
+      );
+      assert(
+        orphanedThumbRecords.length === 0,
+        `Failed thumbnail inspection leaves zero orphaned upload records in storage (found ${orphanedThumbRecords.length})`
+      );
+
+      // 9b.7: Concurrent thumbnail upload attempts cannot exceed configured quota and rejected ones write zero files
+      const filesBeforeConcurrentThumb = getUploadsFileCount();
+      const simultaneousThumbs = await Promise.all(
+        Array.from({ length: 6 }, (_, idx) =>
+          sendThumbnailMultipart(thumbConcurrentUser.token, `conc_thumb_${idx}.jpg`, validThumbBuffer, 'image/jpeg', thumbConcurrentIp)
+        )
+      );
+      const concurrentThumbBodies = await Promise.all(simultaneousThumbs.map(async res => ({ status: res.status, headers: res.headers, body: await res.json().catch(() => ({})) })));
+      for (const item of concurrentThumbBodies) {
+        if (item.status === 200 && item.body?.fileId) {
+          createdThumbFileIds.push(item.body.fileId);
+        }
+      }
+      const concThumbAllowed = concurrentThumbBodies.filter(r => r.status === 200).length;
+      const concThumbBlocked = concurrentThumbBodies.filter(r => r.status === 429).length;
+      assert(
+        concThumbAllowed === 2,
+        `Concurrent thumbnail uploads strictly capped at quota limit (allowed: ${concThumbAllowed}, expected: 2)`
+      );
+      assert(
+        concThumbBlocked === 4,
+        `Excess concurrent thumbnail uploads rejected with HTTP 429 (rejected: ${concThumbBlocked}, expected: 4)`
+      );
+      assert(
+        concurrentThumbBodies.filter(r => r.status === 429).every(r => {
+          const ra = r.headers.get('Retry-After');
+          return !!ra && parseInt(ra, 10) > 0;
+        }),
+        'All concurrent 429 thumbnail responses include positive Retry-After header'
+      );
+      assert(
+        getUploadsFileCount() === filesBeforeConcurrentThumb + 2,
+        `Only the 2 allowed concurrent thumbnail uploads wrote files to disk (delta: ${getUploadsFileCount() - filesBeforeConcurrentThumb})`
+      );
+
+      // 9b.8: Video upload rate-limit behavior remains unchanged and isolated from thumbnail quota
+      // thumbUser1 has exhausted their thumbnail quota, but their video upload quota must remain intact
+      const videoAfterThumbExhaust = await sendMultipartUpload(thumbUser1.token, 'video_after_thumb_exhaust.mp4', dummyMp4, thumbIp1);
+      assert(
+        videoAfterThumbExhaust.status === 200 || videoAfterThumbExhaust.status === 400,
+        `Video upload quota remains isolated and unaffected by exhausted thumbnail quota (HTTP ${videoAfterThumbExhaust.status})`
+      );
+    } finally {
+      // Clean up all uploaded test thumbnail files and upload records
+      for (const fileId of createdThumbFileIds) {
+        if (!fileId) continue;
+        const candidatePath = path.resolve(uploadsDir, path.basename(fileId));
+        if (fs.existsSync(candidatePath)) {
+          try { fs.unlinkSync(candidatePath); } catch { /* ignore */ }
+        }
+        try { await storage.uploads.deleteUpload(fileId); } catch { /* ignore */ }
+      }
+
+      // Clean up rate-limit records created for Section 9b
+      for (const key of createdThumbRateKeys) {
+        try { await storage.rateLimits.clearRateLimits?.({ key }); } catch { /* ignore */ }
+      }
+
+      // Restore upload env vars
+      if (originalThumbUploadLimit !== undefined) process.env.UPLOAD_RATE_LIMIT = originalThumbUploadLimit;
+      else delete process.env.UPLOAD_RATE_LIMIT;
+      if (originalThumbUploadWindow !== undefined) process.env.UPLOAD_RATE_WINDOW = originalThumbUploadWindow;
+      else delete process.env.UPLOAD_RATE_WINDOW;
+      if (originalThumbUserLimit !== undefined) process.env.UPLOAD_USER_RATE_LIMIT = originalThumbUserLimit;
+      else delete process.env.UPLOAD_USER_RATE_LIMIT;
+      if (originalThumbUserWindow !== undefined) process.env.UPLOAD_USER_RATE_WINDOW = originalThumbUserWindow;
+      else delete process.env.UPLOAD_USER_RATE_WINDOW;
+      if (originalThumbIpLimit !== undefined) process.env.UPLOAD_IP_RATE_LIMIT = originalThumbIpLimit;
+      else delete process.env.UPLOAD_IP_RATE_LIMIT;
+      if (originalThumbIpWindow !== undefined) process.env.UPLOAD_IP_RATE_WINDOW = originalThumbIpWindow;
+      else delete process.env.UPLOAD_IP_RATE_WINDOW;
+    }
+
+    // ---------------------------------------------------------
     // 10. Untrusted Proxy Protection & Client IP Semantics
     // ---------------------------------------------------------
     console.log('\n[10. Untrusted Proxy Protection & Client IP Semantics]');
