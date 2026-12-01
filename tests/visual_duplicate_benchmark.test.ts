@@ -46,34 +46,49 @@ export interface BenchmarkSummary {
   };
 }
 
-export async function runVisualDuplicateBenchmark(): Promise<BenchmarkSummary> {
+export interface VisualBenchmarkRunOptions {
+  benchmarkDir?: string;
+  ffmpegRunner?: (args: string[]) => Promise<unknown>;
+  onBeforeFinally?: (results: BenchmarkCaseResult[]) => void;
+}
+
+export async function runVisualDuplicateBenchmark(options?: VisualBenchmarkRunOptions): Promise<BenchmarkSummary> {
   console.log('================================================================');
   console.log('--- DETERMINISTIC SYNTHETIC REGRESSION TEST SUITE ---');
   console.log('    Visual Duplicate & Slideshow Behavioral Fixtures');
   console.log('================================================================\n');
 
-  const benchmarkDir = path.resolve(process.cwd(), 'tests', 'fixtures', 'visual_benchmark');
+  const benchmarkDir = options?.benchmarkDir
+    ? path.resolve(options.benchmarkDir)
+    : path.resolve(process.cwd(), 'tests', 'fixtures', 'visual_benchmark');
   if (!fs.existsSync(benchmarkDir)) {
     fs.mkdirSync(benchmarkDir, { recursive: true });
   }
 
+  const runFfmpeg = options?.ffmpegRunner ?? ((args: string[]) => execFileAsync('ffmpeg', args));
   const results: BenchmarkCaseResult[] = [];
   const generatedVideos: string[] = [];
+
+  const ensureFixtureVideo = async (filePath: string, ffmpegArgs: string[]): Promise<void> => {
+    if (fs.existsSync(filePath)) {
+      return;
+    }
+    // Track before invoking FFmpeg so partial outputs from failed runs are also cleaned up
+    generatedVideos.push(filePath);
+    await runFfmpeg(ffmpegArgs);
+  };
 
   try {
     // -------------------------------------------------------------------------
     // FIXTURE 1: Identical Repeated Textured Footage (Positive / Expected Duplicate)
     // -------------------------------------------------------------------------
     const vid1Path = path.resolve(benchmarkDir, 'case1_identical_repeat.mp4');
-    if (!fs.existsSync(vid1Path)) {
-      await execFileAsync('ffmpeg', [
-        '-y',
-        '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=10:duration=2[v1];color=c=black:size=320x240:rate=10:duration=2[v2];testsrc=size=320x240:rate=10:duration=2[v3];[v1][v2][v3]concat=n=3:v=1:a=0',
-        '-c:v', 'libx264',
-        vid1Path
-      ]);
-    }
-    generatedVideos.push(vid1Path);
+    await ensureFixtureVideo(vid1Path, [
+      '-y',
+      '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=10:duration=2[v1];color=c=black:size=320x240:rate=10:duration=2[v2];testsrc=size=320x240:rate=10:duration=2[v3];[v1][v2][v3]concat=n=3:v=1:a=0',
+      '-c:v', 'libx264',
+      vid1Path
+    ]);
 
     const meta1 = await mediaInspector.inspect(vid1Path, 'case1_identical_repeat.mp4');
     const res1 = await videoProcessor.analyzeVideo(vid1Path, meta1, 'standard');
@@ -94,15 +109,12 @@ export async function runVisualDuplicateBenchmark(): Promise<BenchmarkSummary> {
     // FIXTURE 2: Repeated Footage with Brightness/Contrast Shift (Positive)
     // -------------------------------------------------------------------------
     const vid2Path = path.resolve(benchmarkDir, 'case2_brightness_shift_repeat.mp4');
-    if (!fs.existsSync(vid2Path)) {
-      await execFileAsync('ffmpeg', [
-        '-y',
-        '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=10:duration=2[v1];color=c=navy:size=320x240:duration=2[v2];testsrc=size=320x240:rate=10:duration=2,eq=brightness=0.08:contrast=1.06[v3];[v1][v2][v3]concat=n=3:v=1:a=0',
-        '-c:v', 'libx264',
-        vid2Path
-      ]);
-    }
-    generatedVideos.push(vid2Path);
+    await ensureFixtureVideo(vid2Path, [
+      '-y',
+      '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=10:duration=2[v1];color=c=navy:size=320x240:duration=2[v2];testsrc=size=320x240:rate=10:duration=2,eq=brightness=0.08:contrast=1.06[v3];[v1][v2][v3]concat=n=3:v=1:a=0',
+      '-c:v', 'libx264',
+      vid2Path
+    ]);
 
     const meta2 = await mediaInspector.inspect(vid2Path, 'case2_brightness_shift_repeat.mp4');
     const res2 = await videoProcessor.analyzeVideo(vid2Path, meta2, 'standard');
@@ -123,15 +135,12 @@ export async function runVisualDuplicateBenchmark(): Promise<BenchmarkSummary> {
     // FIXTURE 3: Different Scenes with Similar Dominant Color (Negative / Reject)
     // -------------------------------------------------------------------------
     const vid3Path = path.resolve(benchmarkDir, 'case3_similar_color_distinct.mp4');
-    if (!fs.existsSync(vid3Path)) {
-      await execFileAsync('ffmpeg', [
-        '-y',
-        '-f', 'lavfi', '-i', 'color=c=0x102040:size=320x240:duration=2,drawbox=x=120:y=20:w=80:h=200:color=white@0.8:t=fill[v1];color=c=0x102040:size=320x240:duration=2,drawbox=x=20:y=100:w=280:h=40:color=yellow@0.8:t=fill[v2];[v1][v2]concat=n=2:v=1:a=0',
-        '-c:v', 'libx264',
-        vid3Path
-      ]);
-    }
-    generatedVideos.push(vid3Path);
+    await ensureFixtureVideo(vid3Path, [
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=0x102040:size=320x240:duration=2,drawbox=x=120:y=20:w=80:h=200:color=white@0.8:t=fill[v1];color=c=0x102040:size=320x240:duration=2,drawbox=x=20:y=100:w=280:h=40:color=yellow@0.8:t=fill[v2];[v1][v2]concat=n=2:v=1:a=0',
+      '-c:v', 'libx264',
+      vid3Path
+    ]);
 
     const meta3 = await mediaInspector.inspect(vid3Path, 'case3_similar_color_distinct.mp4');
     const res3 = await videoProcessor.analyzeVideo(vid3Path, meta3, 'standard');
@@ -152,15 +161,12 @@ export async function runVisualDuplicateBenchmark(): Promise<BenchmarkSummary> {
     // FIXTURE 4: Different Scenes with Matching Average Luminance (Negative / Reject)
     // -------------------------------------------------------------------------
     const vid4Path = path.resolve(benchmarkDir, 'case4_matched_luminance_distinct.mp4');
-    if (!fs.existsSync(vid4Path)) {
-      await execFileAsync('ffmpeg', [
-        '-y',
-        '-f', 'lavfi', '-i', 'smptebars=size=320x240:rate=10:duration=2[v1];color=c=0x808080:size=320x240:duration=2[v2];[v1][v2]concat=n=2:v=1:a=0',
-        '-c:v', 'libx264',
-        vid4Path
-      ]);
-    }
-    generatedVideos.push(vid4Path);
+    await ensureFixtureVideo(vid4Path, [
+      '-y',
+      '-f', 'lavfi', '-i', 'smptebars=size=320x240:rate=10:duration=2[v1];color=c=0x808080:size=320x240:duration=2[v2];[v1][v2]concat=n=2:v=1:a=0',
+      '-c:v', 'libx264',
+      vid4Path
+    ]);
 
     const meta4 = await mediaInspector.inspect(vid4Path, 'case4_matched_luminance_distinct.mp4');
     const res4 = await videoProcessor.analyzeVideo(vid4Path, meta4, 'standard');
@@ -181,15 +187,12 @@ export async function runVisualDuplicateBenchmark(): Promise<BenchmarkSummary> {
     // FIXTURE 5: Short Repeated Content (Positive)
     // -------------------------------------------------------------------------
     const vid5Path = path.resolve(benchmarkDir, 'case5_short_repeated_bumper.mp4');
-    if (!fs.existsSync(vid5Path)) {
-      await execFileAsync('ffmpeg', [
-        '-y',
-        '-f', 'lavfi', '-i', 'color=c=darkgreen:size=320x240:duration=1.5,drawbox=x=80:y=60:w=160:h=120:color=white:t=fill[b1];color=c=black:size=320x240:duration=2.5[mid];color=c=darkgreen:size=320x240:duration=1.5,drawbox=x=80:y=60:w=160:h=120:color=white:t=fill[b2];[b1][mid][b2]concat=n=3:v=1:a=0',
-        '-c:v', 'libx264',
-        vid5Path
-      ]);
-    }
-    generatedVideos.push(vid5Path);
+    await ensureFixtureVideo(vid5Path, [
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=darkgreen:size=320x240:duration=1.5,drawbox=x=80:y=60:w=160:h=120:color=white:t=fill[b1];color=c=black:size=320x240:duration=2.5[mid];color=c=darkgreen:size=320x240:duration=1.5,drawbox=x=80:y=60:w=160:h=120:color=white:t=fill[b2];[b1][mid][b2]concat=n=3:v=1:a=0',
+      '-c:v', 'libx264',
+      vid5Path
+    ]);
 
     const meta5 = await mediaInspector.inspect(vid5Path, 'case5_short_repeated_bumper.mp4');
     const res5 = await videoProcessor.analyzeVideo(vid5Path, meta5, 'standard');
@@ -210,19 +213,16 @@ export async function runVisualDuplicateBenchmark(): Promise<BenchmarkSummary> {
     // FIXTURE 6: Continuous Dynamic Footage Without Repetition (Negative / Reject)
     // -------------------------------------------------------------------------
     const vid6Path = path.resolve(benchmarkDir, 'case6_continuous_no_repeat.mp4');
-    if (!fs.existsSync(vid6Path)) {
-      await execFileAsync('ffmpeg', [
-        '-y',
-        '-f', 'lavfi', '-i', 'testsrc=duration=2:size=320x240:rate=10',
-        '-f', 'lavfi', '-i', 'smptebars=duration=2:size=320x240:rate=10',
-        '-f', 'lavfi', '-i', 'testsrc2=duration=2:size=320x240:rate=10',
-        '-filter_complex', '[0:v][1:v][2:v]concat=n=3:v=1:a=0[outv]',
-        '-map', '[outv]',
-        '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
-        vid6Path
-      ]);
-    }
-    generatedVideos.push(vid6Path);
+    await ensureFixtureVideo(vid6Path, [
+      '-y',
+      '-f', 'lavfi', '-i', 'testsrc=duration=2:size=320x240:rate=10',
+      '-f', 'lavfi', '-i', 'smptebars=duration=2:size=320x240:rate=10',
+      '-f', 'lavfi', '-i', 'testsrc2=duration=2:size=320x240:rate=10',
+      '-filter_complex', '[0:v][1:v][2:v]concat=n=3:v=1:a=0[outv]',
+      '-map', '[outv]',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+      vid6Path
+    ]);
 
     const meta6 = await mediaInspector.inspect(vid6Path, 'case6_continuous_no_repeat.mp4');
     const res6 = await videoProcessor.analyzeVideo(vid6Path, meta6, 'standard');
@@ -243,15 +243,12 @@ export async function runVisualDuplicateBenchmark(): Promise<BenchmarkSummary> {
     // FIXTURE 7: Static Multi-Slide Slideshow (Positive Slideshow)
     // -------------------------------------------------------------------------
     const vid7Path = path.resolve(benchmarkDir, 'case7_static_slideshow.mp4');
-    if (!fs.existsSync(vid7Path)) {
-      await execFileAsync('ffmpeg', [
-        '-y',
-        '-f', 'lavfi', '-i', 'color=c=red:size=320x240:duration=2[s1];color=c=green:size=320x240:duration=2[s2];color=c=blue:size=320x240:duration=2[s3];color=c=yellow:size=320x240:duration=2[s4];[s1][s2][s3][s4]concat=n=4:v=1:a=0',
-        '-c:v', 'libx264',
-        vid7Path
-      ]);
-    }
-    generatedVideos.push(vid7Path);
+    await ensureFixtureVideo(vid7Path, [
+      '-y',
+      '-f', 'lavfi', '-i', 'color=c=red:size=320x240:duration=2[s1];color=c=green:size=320x240:duration=2[s2];color=c=blue:size=320x240:duration=2[s3];color=c=yellow:size=320x240:duration=2[s4];[s1][s2][s3][s4]concat=n=4:v=1:a=0',
+      '-c:v', 'libx264',
+      vid7Path
+    ]);
 
     const meta7 = await mediaInspector.inspect(vid7Path, 'case7_static_slideshow.mp4');
     const res7 = await videoProcessor.analyzeVideo(vid7Path, meta7, 'standard');
@@ -272,15 +269,12 @@ export async function runVisualDuplicateBenchmark(): Promise<BenchmarkSummary> {
     // FIXTURE 8: Dynamic Panning Motion Footage (Negative Slideshow / Reject)
     // -------------------------------------------------------------------------
     const vid8Path = path.resolve(benchmarkDir, 'case8_continuous_motion.mp4');
-    if (!fs.existsSync(vid8Path)) {
-      await execFileAsync('ffmpeg', [
-        '-y',
-        '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=10:duration=4',
-        '-c:v', 'libx264',
-        vid8Path
-      ]);
-    }
-    generatedVideos.push(vid8Path);
+    await ensureFixtureVideo(vid8Path, [
+      '-y',
+      '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=10:duration=4',
+      '-c:v', 'libx264',
+      vid8Path
+    ]);
 
     const meta8 = await mediaInspector.inspect(vid8Path, 'case8_continuous_motion.mp4');
     const res8 = await videoProcessor.analyzeVideo(vid8Path, meta8, 'standard');
@@ -297,8 +291,11 @@ export async function runVisualDuplicateBenchmark(): Promise<BenchmarkSummary> {
       details: `Motion energy correctly avoids false slideshow classification. Status: ${res8.slideshowAnalysisStatus}`
     });
 
+    if (options?.onBeforeFinally) {
+      options.onBeforeFinally(results);
+    }
   } finally {
-    // Clean up temporary benchmark media files
+    // Clean up only temporary benchmark media files created during this execution
     for (const vPath of generatedVideos) {
       try {
         if (fs.existsSync(vPath)) fs.unlinkSync(vPath);
