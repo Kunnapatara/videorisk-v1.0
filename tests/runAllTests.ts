@@ -158,6 +158,10 @@ async function main() {
     const { runPhase2AIntelligenceFoundationTests } = await import('./phase2a_intelligence_foundation.test');
     await runPhase2AIntelligenceFoundationTests();
 
+    // Run Suite 33: Moat Foundation Completion (Policy Versioning, Outcome Feedback, Lifecycle & Retention)
+    const { runMoatFoundationCompletionTests } = await import('./moat_foundation_completion.test');
+    await runMoatFoundationCompletionTests();
+
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(2);
     console.log(`\n🎉 ALL AUTOMATED VERIFICATION SUITES COMPLETED SUCCESSFULLY in ${elapsed}s!`);
     process.exit(0);

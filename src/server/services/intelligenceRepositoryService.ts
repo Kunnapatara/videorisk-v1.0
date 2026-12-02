@@ -12,13 +12,18 @@ import {
   FingerprintInput,
   FingerprintRecord,
   MediaMetadata,
+  OutcomeFeedbackRecord,
   PersistedEvidenceRecord,
+  PolicyStatus,
+  PolicyVersionRecord,
+  PolicyVersionSummary,
   ReScanComparison,
   RiskReport,
   ScanJob,
   StoredAudioSignature,
   StoredVisualSignature,
 } from '../../types';
+import { verifyPolicyVersionIntegrity } from '../intelligence/policyRegistry';
 import { AudioAnalysisResult } from '../pipeline/audioProcessor';
 import { VideoAnalysisResult } from '../pipeline/videoProcessor';
 import { policyIntelligenceEngine } from '../intelligence/policyIntelligence';
@@ -531,19 +536,39 @@ function sanitizeScanMediaPathField(value?: string): string | undefined {
   return sanitizeMediaLocationField(value);
 }
 
+export function resolvePolicyStatus(policyVersion?: string | null): PolicyStatus {
+  return typeof policyVersion === 'string' && policyVersion.trim().length > 0
+    ? 'VERSIONED'
+    : 'LEGACY_UNVERSIONED';
+}
+
 export function sanitizeScanForApi(scan: ScanJob): ScanJob {
   const base = redactHostPathsRecursive(scan);
+  const policyVersion = scan.policyVersion ?? null;
+  const policySnapshotChecksum = scan.policySnapshotChecksum ?? null;
   return {
     ...base,
     videoPath: sanitizeScanMediaPathField(scan.videoPath) ?? '',
     thumbnailPath: scan.thumbnailPath !== undefined ? sanitizeScanMediaPathField(scan.thumbnailPath) : undefined,
     proxyPath: scan.proxyPath !== undefined ? sanitizeScanMediaPathField(scan.proxyPath) : undefined,
     error: scan.error !== undefined ? redactHostFilesystemPaths(scan.error) : undefined,
+    policyVersion,
+    policySnapshotChecksum,
+    policyStatus: scan.policyStatus || resolvePolicyStatus(policyVersion),
   };
 }
 
 export function sanitizeReportForApi(report: RiskReport): RiskReport {
-  return redactHostPathsRecursive(report);
+  const base = redactHostPathsRecursive(report);
+  const policyVersion = report.policyVersion ?? null;
+  const policySnapshotChecksum = report.policySnapshotChecksum ?? null;
+  return {
+    ...base,
+    policyVersion,
+    policySchemaVersion: report.policySchemaVersion ?? null,
+    policySnapshotChecksum,
+    policyStatus: report.policyStatus || resolvePolicyStatus(policyVersion),
+  };
 }
 
 export function sanitizeComparisonForApi(comparison: ReScanComparison): ReScanComparison {
@@ -553,13 +578,56 @@ export function sanitizeComparisonForApi(comparison: ReScanComparison): ReScanCo
 export function sanitizeDetectionHistoryEventForApi(
   event: DetectionHistoryEvent
 ): DetectionHistoryEvent {
-  return redactHostPathsRecursive(event);
+  const base = redactHostPathsRecursive(event);
+  const policyVersion = event.policyVersion ?? null;
+  const policySnapshotChecksum = event.policySnapshotChecksum ?? null;
+  return {
+    ...base,
+    policyVersion,
+    policySnapshotChecksum,
+    policyStatus: event.policyStatus || resolvePolicyStatus(policyVersion),
+  };
 }
 
 export function sanitizeFingerprintForApi(
   record: FingerprintRecord
 ): FingerprintRecord {
   return redactHostPathsRecursive(record);
+}
+
+export function sanitizePolicyVersionForApi(record: PolicyVersionRecord): PolicyVersionSummary {
+  const integrity = verifyPolicyVersionIntegrity(record);
+  const sanitizedNotes = record.notes ? (redactHostFilesystemPaths(record.notes) ?? null) : null;
+  return {
+    versionId: record.versionId,
+    schemaVersion: record.schemaVersion,
+    snapshotChecksum: record.snapshotChecksum,
+    isActive: Boolean(record.isActive),
+    createdAt: record.createdAt,
+    effectiveAt: record.effectiveAt,
+    notes: sanitizedNotes,
+    manifest: redactHostPathsRecursive(record.manifest),
+    integrityVerified: record.integrityVerified ?? integrity.integrityVerified,
+    integrityStatus: record.integrityStatus ?? integrity.integrityStatus,
+    ...(record.integrityReason || integrity.integrityReason
+      ? { integrityReason: redactHostFilesystemPaths(record.integrityReason || integrity.integrityReason) }
+      : {}),
+  };
+}
+
+export function sanitizeOutcomeFeedbackForApi(record: OutcomeFeedbackRecord): OutcomeFeedbackRecord {
+  const base = redactHostPathsRecursive(record);
+  const policyVersion = record.policyVersion ?? null;
+  const policySnapshotChecksum = record.policySnapshotChecksum ?? null;
+  return {
+    ...base,
+    evidenceId: record.evidenceId ?? null,
+    findingId: record.findingId ?? null,
+    comment: record.comment ? (redactHostFilesystemPaths(record.comment) ?? null) : null,
+    policyVersion,
+    policySnapshotChecksum,
+    policyStatus: record.policyStatus || resolvePolicyStatus(policyVersion),
+  };
 }
 
 export function sanitizeChannelRecordForApi<
@@ -814,6 +882,8 @@ export function buildDetectionHistoryEventsForScan(params: {
 }): DetectionHistoryInput[] {
   const { scan, report, evidence, fingerprints, comparison, parentReport, parentScan, parentFingerprints } = params;
   const detectedAt = scan.completedAt || new Date().toISOString();
+  const resolvedPolicyVersion = scan.policyVersion ?? report.policyVersion ?? null;
+  const resolvedPolicyChecksum = scan.policySnapshotChecksum ?? report.policySnapshotChecksum ?? null;
   const events: DetectionHistoryInput[] = [];
   const defaultFingerprintId = pickFingerprintForDomain('video_audio', fingerprints);
 
@@ -1120,6 +1190,14 @@ export function buildDetectionHistoryEventsForScan(params: {
   }
 
   emitNotVerifiedCoverageEvents();
+  for (const ev of events) {
+    if (ev.policyVersion === undefined) {
+      ev.policyVersion = resolvedPolicyVersion;
+    }
+    if (ev.policySnapshotChecksum === undefined) {
+      ev.policySnapshotChecksum = resolvedPolicyChecksum;
+    }
+  }
   return events;
 }
 
@@ -1142,6 +1220,8 @@ export function buildFailedScanDetectionHistoryEvent(
     detectorStatus: 'ANALYSIS_UNAVAILABLE',
     resultStatus: 'NOT VERIFIED',
     processingVersion: PIPELINE_DETECTION_PROCESSING_VERSION,
+    policyVersion: scan.policyVersion ?? null,
+    policySnapshotChecksum: scan.policySnapshotChecksum ?? null,
     verificationReason: failureReason || 'Scan processing failed before verification completed',
     idempotencyKey: `det_hist:${scan.id}:scan_failed`,
     details: {

@@ -83,7 +83,8 @@ export class RetentionService {
    * Executes one idempotent, non-overlapping retention & orphaned cleanup sweep:
    * 1. Reconciles any `CLEANUP_PENDING` scans (e.g., partial deletion failure before restart).
    * 2. Expires raw video/proxy/thumbnail media on completed/failed scans beyond MEDIA_RETENTION_HOURS
-   *    while preserving structured reports, evidence, comparisons, channel intelligence, and billing records.
+   *    while preserving structured reports, evidence, fingerprints, detection history, outcome feedback,
+   *    comparisons, channel intelligence, global immutable policy versions, and billing records.
    * 3. Removes orphaned expired uploads no longer referenced by any active scan.
    * 4. Cleans orphaned temporary frame captures (`uploads/frames/*`) and `.tmp` files beyond TEMP_ARTIFACT_RETENTION_HOURS.
    */
@@ -203,7 +204,8 @@ export class RetentionService {
 
       // ------------------------------------------------------------------
       // 2. Expire raw media on terminal scans older than MEDIA_RETENTION_HOURS
-      //    Preserve scans, reports, evidence, comparisons, channel intelligence & billing records.
+      //    Preserve scans, reports, evidence, fingerprints, detection history, outcome feedback,
+      //    comparisons, channel intelligence, immutable policy versions & billing records.
       // ------------------------------------------------------------------
       const removedPathSet = new Set<string>();
 

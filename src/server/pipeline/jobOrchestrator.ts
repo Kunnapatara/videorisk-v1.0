@@ -15,9 +15,11 @@ import {
   extractAudioSpectralFingerprint,
   extractMediaSha256Fingerprint,
   extractVisualDhashFingerprint,
+  resolvePolicyStatus,
 } from '../services/intelligenceRepositoryService';
 import {
   FingerprintRecord,
+  PolicyVersionRecord,
   ScanJob,
   ScanStage,
   JobStatus,
@@ -291,8 +293,15 @@ export class JobOrchestrator {
 
           if (preUpdateScan && this.storageRepo.detectionHistory) {
             try {
+              const resolvedPolicy = await this.resolveScanPolicyVersion(preUpdateScan);
+              const scanWithPolicy: ScanJob = {
+                ...preUpdateScan,
+                policyVersion: preUpdateScan.policyVersion ?? resolvedPolicy?.versionId ?? null,
+                policySnapshotChecksum: preUpdateScan.policySnapshotChecksum ?? resolvedPolicy?.snapshotChecksum ?? null,
+                policyStatus: resolvePolicyStatus(preUpdateScan.policyVersion ?? resolvedPolicy?.versionId ?? null),
+              };
               const failedEvent = buildFailedScanDetectionHistoryEvent(
-                preUpdateScan,
+                scanWithPolicy,
                 err?.message || 'Scan processing failed'
               );
               await this.storageRepo.detectionHistory.appendEvents(scanId, [failedEvent], leaseToken);
@@ -353,6 +362,17 @@ export class JobOrchestrator {
     return new Promise(resolve => setTimeout(resolve, ms));
   }
 
+  private async resolveScanPolicyVersion(scan: ScanJob): Promise<PolicyVersionRecord | null> {
+    if (!this.storageRepo.policyVersions) {
+      return null;
+    }
+    if (scan.policyVersion) {
+      const pinned = await this.storageRepo.policyVersions.getPolicyVersion(scan.policyVersion);
+      if (pinned) return pinned;
+    }
+    return await this.storageRepo.policyVersions.getActivePolicyVersion();
+  }
+
   private async processJob(
     scanId: string, 
     leaseToken?: string, 
@@ -369,6 +389,18 @@ export class JobOrchestrator {
     const scan = await this.storageRepo.scans.getScan(scanId);
     if (!scan) throw new Error('Scan not found');
 
+    const resolvedPolicy = await this.resolveScanPolicyVersion(scan);
+    const effectivePolicyVersion = scan.policyVersion ?? resolvedPolicy?.versionId ?? null;
+    const effectivePolicyChecksum = scan.policySnapshotChecksum ?? resolvedPolicy?.snapshotChecksum ?? null;
+    const effectivePolicySchemaVersion = resolvedPolicy?.schemaVersion ?? null;
+    const effectivePolicyStatus = resolvePolicyStatus(effectivePolicyVersion);
+    const effectiveScan: ScanJob = {
+      ...scan,
+      policyVersion: effectivePolicyVersion,
+      policySnapshotChecksum: effectivePolicyChecksum,
+      policyStatus: effectivePolicyStatus,
+    };
+
     const startTime = Date.now();
     let tempFramesDirToClean: string | null = null;
     let deductedCredits = 0;
@@ -379,7 +411,13 @@ export class JobOrchestrator {
       await this.storageRepo.scans.updateScan(scanId, {
         status: 'INSPECTING',
         currentStage: 'Media inspection',
-        completedStages: ['Upload']
+        completedStages: ['Upload'],
+        ...(scan.policyVersion == null && effectivePolicyVersion
+          ? {
+              policyVersion: effectivePolicyVersion,
+              policySnapshotChecksum: effectivePolicyChecksum,
+            }
+          : {}),
       }, leaseToken);
 
       await analyticsService.trackSafe(
@@ -615,6 +653,11 @@ export class JobOrchestrator {
       const policyStart = Date.now();
       const report = this.deps.policyIntelligenceEngine.buildReport({
         ...evidenceInput,
+        policyContext: {
+          policyVersion: effectivePolicyVersion,
+          policySchemaVersion: effectivePolicySchemaVersion,
+          policySnapshotChecksum: effectivePolicyChecksum,
+        },
         benchmarkTimings: {
           totalProcessingSeconds: parseFloat(((Date.now() - startTime) / 1000).toFixed(2)),
           inspectionMs,
@@ -661,7 +704,7 @@ export class JobOrchestrator {
           }
           const comparison = this.deps.policyIntelligenceEngine.generateComparison(parentReport, report, {
             originalScanRecord: parentScan || undefined,
-            revisedScanRecord: { ...scan, metadata, status: 'COMPLETED' },
+            revisedScanRecord: { ...effectiveScan, metadata, status: 'COMPLETED' },
             originalFingerprints: parentFingerprints,
             revisedFingerprints: persistedFingerprints,
           });
@@ -674,7 +717,7 @@ export class JobOrchestrator {
       // Persist structured detection history linked to scan, fingerprints, and evidence
       if (this.storageRepo.detectionHistory) {
         const historyEvents = buildDetectionHistoryEventsForScan({
-          scan: { ...scan, metadata, status: 'COMPLETED', completedAt },
+          scan: { ...effectiveScan, metadata, status: 'COMPLETED', completedAt },
           report,
           evidence: persistedEvidence,
           fingerprints: persistedFingerprints,

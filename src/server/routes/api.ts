@@ -29,15 +29,26 @@ import {
   cleanupMediaPaths,
 } from '../services/mediaCleanupService';
 import {
+  resolvePolicyStatus,
   sanitizeChannelRecordForApi,
   sanitizeComparisonForApi,
   sanitizeDetectionHistoryEventForApi,
   sanitizeErrorMessageForApi,
   sanitizeEvidenceRecordForApi,
   sanitizeFingerprintForApi,
+  sanitizeOutcomeFeedbackForApi,
+  sanitizePolicyVersionForApi,
   sanitizeReportForApi,
   sanitizeScanForApi,
 } from '../services/intelligenceRepositoryService';
+import {
+  ALL_OUTCOME_FEEDBACK_VALUES,
+  OUTCOME_FEEDBACK_CATEGORIES,
+  OutcomeFeedbackError,
+  getFeedbackForScan,
+  queryUserFeedback,
+  submitOutcomeFeedback,
+} from '../services/outcomeFeedbackService';
 import { executePermanentAccountDeletion } from '../services/accountDeletionService';
 import {
   isProductionEnvironment,
@@ -57,6 +68,8 @@ import {
   EvidenceDomain,
   EvidenceStatus,
   FingerprintType,
+  OutcomeFeedbackCategory,
+  OutcomeFeedbackValue,
   ScanJob,
   ScanMode,
   UserAccount,
@@ -1090,6 +1103,62 @@ export const thumbnailUploadRateLimitMiddleware: RequestHandler = createUploadRa
   networkErrorMessage: 'Thumbnail upload rate limit exceeded for your network. Please wait before uploading another thumbnail.',
   accountErrorMessage: 'Thumbnail upload rate limit exceeded for your account. Please wait before uploading another thumbnail.',
 });
+
+export const feedbackRateLimitMiddleware: RequestHandler = async (req, res, next) => {
+  try {
+    const user = (req as any).user;
+    if (!user) {
+      res.status(401).json({ error: 'Unauthorized: A valid active session is required.' });
+      return;
+    }
+
+    const clientIp = getClientIp(req);
+    const userLimit = resolveRateLimitInt(process.env.FEEDBACK_USER_RATE_LIMIT, undefined, 30);
+    const userWindow = resolveRateLimitInt(process.env.FEEDBACK_USER_RATE_WINDOW, undefined, 60);
+    const ipLimit = resolveRateLimitInt(process.env.FEEDBACK_IP_RATE_LIMIT, undefined, 60);
+    const ipWindow = resolveRateLimitInt(process.env.FEEDBACK_IP_RATE_WINDOW, undefined, 60);
+
+    const multiStatus = await storage.rateLimits.consumeRateLimits([
+      { key: `user_${user.id}`, action: 'feedback_user', limit: userLimit, windowSeconds: userWindow },
+      { key: `ip_${clientIp}`, action: 'feedback_ip', limit: ipLimit, windowSeconds: ipWindow },
+    ]);
+
+    if (!multiStatus.allowed) {
+      res.setHeader('Retry-After', String(multiStatus.retryAfter));
+      res.status(429).json({
+        error: 'Feedback submission rate limit exceeded. Please wait before submitting again.',
+        retryAfter: multiStatus.retryAfter,
+      });
+      return;
+    }
+
+    next();
+  } catch (err: any) {
+    console.error('[Feedback Rate Limit Error]:', err?.message || err);
+    res.status(500).json({ error: 'Failed to evaluate feedback rate limit.' });
+  }
+};
+
+async function resolveActivePolicyAttribution(): Promise<{
+  policyVersion: string | null;
+  policySnapshotChecksum: string | null;
+  policyStatus: ReturnType<typeof resolvePolicyStatus>;
+}> {
+  if (!storage.policyVersions) {
+    return {
+      policyVersion: null,
+      policySnapshotChecksum: null,
+      policyStatus: 'LEGACY_UNVERSIONED',
+    };
+  }
+  const active = await storage.policyVersions.getActivePolicyVersion();
+  const policyVersion = active?.versionId ?? null;
+  return {
+    policyVersion,
+    policySnapshotChecksum: active?.snapshotChecksum ?? null,
+    policyStatus: resolvePolicyStatus(policyVersion),
+  };
+}
 
 /**
  * Pre-upload authorization check for re-scanning.
@@ -2977,6 +3046,7 @@ apiRouter.post('/scans', async (req: Request, res: Response) => {
     }
 
     const scanId = `scan_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const activePolicy = await resolveActivePolicyAttribution();
 
     const scanJob: ScanJob = {
       id: scanId,
@@ -2995,7 +3065,10 @@ apiRouter.post('/scans', async (req: Request, res: Response) => {
       creditsUsed: isOwnerTesting ? 0 : requiredCredits,
       createdAt: new Date().toISOString(),
       parentScanId: parentScan?.id,
-      isRescan: !!isRescan
+      isRescan: !!isRescan,
+      policyVersion: activePolicy.policyVersion,
+      policySnapshotChecksum: activePolicy.policySnapshotChecksum,
+      policyStatus: activePolicy.policyStatus,
     };
 
     await storage.scans.createScan(scanJob);
@@ -3103,6 +3176,7 @@ apiRouter.post('/scans/demo', async (req: Request, res: Response) => {
     }
 
     const scanId = `scan_demo_${Date.now()}`;
+    const activePolicy = await resolveActivePolicyAttribution();
     const scanJob: ScanJob = {
       id: scanId,
       userId: user.id,
@@ -3123,7 +3197,10 @@ apiRouter.post('/scans/demo', async (req: Request, res: Response) => {
       creditsUsed: isOwnerTesting ? 0 : requiredCredits,
       createdAt: new Date().toISOString(),
       isRescan: demoType === 'revised' || !!validatedParentScanId,
-      parentScanId: validatedParentScanId
+      parentScanId: validatedParentScanId,
+      policyVersion: activePolicy.policyVersion,
+      policySnapshotChecksum: activePolicy.policySnapshotChecksum,
+      policyStatus: activePolicy.policyStatus,
     };
 
     await storage.scans.createScan(scanJob);
@@ -3576,6 +3653,7 @@ apiRouter.post('/scans/:id/rescan', requireAuthMiddleware, validateRescanAuthori
     }
 
     const newScanId = `scan_rescan_${Date.now()}`;
+    const activePolicy = await resolveActivePolicyAttribution();
 
     const rescanJob: ScanJob = {
       id: newScanId,
@@ -3593,7 +3671,10 @@ apiRouter.post('/scans/:id/rescan', requireAuthMiddleware, validateRescanAuthori
       creditsUsed: isOwnerTesting ? 0 : requiredCredits,
       createdAt: new Date().toISOString(),
       parentScanId: parentScan.id,
-      isRescan: true
+      isRescan: true,
+      policyVersion: activePolicy.policyVersion,
+      policySnapshotChecksum: activePolicy.policySnapshotChecksum,
+      policyStatus: activePolicy.policyStatus,
     };
 
     await storage.scans.createScan(rescanJob);
@@ -4085,6 +4166,261 @@ apiRouter.get('/analytics/events', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('[Analytics Events Error]:', err?.message || err);
     res.status(500).json({ error: 'Failed to retrieve analytics events.' });
+  }
+});
+
+// 19. Policy Versioning Registry (Authenticated Read-Only Inspection)
+apiRouter.get('/policy/active', async (req: Request, res: Response) => {
+  try {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+
+    if (!storage.policyVersions) {
+      return res.status(404).json({ error: 'No active policy version configured.' });
+    }
+    const active = await storage.policyVersions.getActivePolicyVersion();
+    if (!active) {
+      return res.status(404).json({ error: 'No active policy version configured.' });
+    }
+    res.json({ policyVersion: sanitizePolicyVersionForApi(active) });
+  } catch (err: any) {
+    console.error('[Policy Active Error]:', err?.message || err);
+    res.status(500).json({ error: 'Failed to retrieve active policy version.' });
+  }
+});
+
+apiRouter.get('/policy/versions', async (req: Request, res: Response) => {
+  try {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+
+    const versions = storage.policyVersions
+      ? await storage.policyVersions.listPolicyVersions()
+      : [];
+    const active = versions.find((v) => v.isActive) || null;
+    res.json({
+      count: versions.length,
+      activeVersionId: active ? active.versionId : null,
+      versions: versions.map((v) => sanitizePolicyVersionForApi(v)),
+    });
+  } catch (err: any) {
+    console.error('[Policy Versions Error]:', err?.message || err);
+    res.status(500).json({ error: 'Failed to retrieve policy versions.' });
+  }
+});
+
+apiRouter.get('/policy/versions/:versionId', async (req: Request, res: Response) => {
+  try {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+
+    const versionId = typeof req.params.versionId === 'string' ? req.params.versionId.trim() : '';
+    if (!versionId || versionId.length > 64 || !/^[a-zA-Z0-9._-]+$/.test(versionId)) {
+      return res.status(400).json({ error: 'Invalid policy version identifier.' });
+    }
+    if (!storage.policyVersions) {
+      return res.status(404).json({ error: 'Policy version not found.' });
+    }
+    const found = await storage.policyVersions.getPolicyVersion(versionId);
+    if (!found) {
+      return res.status(404).json({ error: 'Policy version not found.' });
+    }
+    res.json({ policyVersion: sanitizePolicyVersionForApi(found) });
+  } catch (err: any) {
+    console.error('[Policy Version Detail Error]:', err?.message || err);
+    res.status(500).json({ error: 'Failed to retrieve policy version.' });
+  }
+});
+
+function parseFeedbackQueryParams(req: Request):
+  | {
+      ok: true;
+      category?: OutcomeFeedbackCategory;
+      outcomeValue?: OutcomeFeedbackValue;
+      limit: number;
+      offset: number;
+      order: 'asc' | 'desc';
+    }
+  | { ok: false; error: string } {
+  let category: OutcomeFeedbackCategory | undefined;
+  if (req.query.category !== undefined && req.query.category !== '') {
+    if (
+      typeof req.query.category !== 'string' ||
+      !OUTCOME_FEEDBACK_CATEGORIES.includes(req.query.category as OutcomeFeedbackCategory)
+    ) {
+      return {
+        ok: false,
+        error: `Invalid category. Allowed values: ${OUTCOME_FEEDBACK_CATEGORIES.join(', ')}.`,
+      };
+    }
+    category = req.query.category as OutcomeFeedbackCategory;
+  }
+
+  let outcomeValue: OutcomeFeedbackValue | undefined;
+  if (req.query.outcomeValue !== undefined && req.query.outcomeValue !== '') {
+    if (
+      typeof req.query.outcomeValue !== 'string' ||
+      !ALL_OUTCOME_FEEDBACK_VALUES.includes(req.query.outcomeValue as OutcomeFeedbackValue)
+    ) {
+      return {
+        ok: false,
+        error: `Invalid outcomeValue. Allowed values: ${ALL_OUTCOME_FEEDBACK_VALUES.join(', ')}.`,
+      };
+    }
+    outcomeValue = req.query.outcomeValue as OutcomeFeedbackValue;
+  }
+
+  let order: 'asc' | 'desc' = 'desc';
+  if (req.query.order !== undefined && req.query.order !== '') {
+    if (req.query.order !== 'asc' && req.query.order !== 'desc') {
+      return { ok: false, error: 'Invalid order parameter. Allowed values: asc, desc.' };
+    }
+    order = req.query.order;
+  }
+
+  let limit = 100;
+  if (req.query.limit !== undefined && req.query.limit !== '') {
+    if (typeof req.query.limit !== 'string' || !/^[1-9]\d*$/.test(req.query.limit.trim())) {
+      return { ok: false, error: 'Invalid limit parameter: must be a positive integer between 1 and 200.' };
+    }
+    const parsedLimit = Number(req.query.limit.trim());
+    if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 200) {
+      return { ok: false, error: 'Invalid limit parameter: must be between 1 and 200.' };
+    }
+    limit = parsedLimit;
+  }
+
+  let offset = 0;
+  if (req.query.offset !== undefined && req.query.offset !== '') {
+    if (typeof req.query.offset !== 'string' || !/^\d+$/.test(req.query.offset.trim())) {
+      return { ok: false, error: 'Invalid offset parameter: must be a non-negative integer.' };
+    }
+    const parsedOffset = Number(req.query.offset.trim());
+    if (!Number.isInteger(parsedOffset) || parsedOffset < 0 || parsedOffset > 1_000_000) {
+      return { ok: false, error: 'Invalid offset parameter: out of allowed bounds.' };
+    }
+    offset = parsedOffset;
+  }
+
+  return { ok: true, category, outcomeValue, limit, offset, order };
+}
+
+// 20. Outcome Feedback Repository (Strict Tenant Ownership & Idempotency)
+apiRouter.post(
+  '/scans/:id/feedback',
+  requireAuthMiddleware,
+  feedbackRateLimitMiddleware,
+  async (req: Request, res: Response) => {
+    try {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+
+      const rawHeaderIdem = req.headers['idempotency-key'];
+      const headerIdempotencyKey = Array.isArray(rawHeaderIdem)
+        ? rawHeaderIdem[0]
+        : rawHeaderIdem;
+
+      const result = await submitOutcomeFeedback({
+        userId: user.id,
+        scanId: req.params.id,
+        body: req.body,
+        headerIdempotencyKey,
+        repo: storage,
+      });
+
+      const status = result.deduplicated ? 200 : 201;
+      res.status(status).json({
+        deduplicated: result.deduplicated,
+        feedback: sanitizeOutcomeFeedbackForApi(result.feedback),
+      });
+    } catch (err: any) {
+      if (err instanceof OutcomeFeedbackError) {
+        return res.status(err.statusCode).json({ error: err.message, code: err.code });
+      }
+      console.error('[Outcome Feedback Submit Error]:', err?.message || err);
+      res.status(500).json({ error: 'Failed to submit outcome feedback.' });
+    }
+  }
+);
+
+apiRouter.get('/scans/:id/feedback', async (req: Request, res: Response) => {
+  try {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+
+    const parsedQuery = parseFeedbackQueryParams(req);
+    if (!parsedQuery.ok) {
+      return res.status(400).json({ error: parsedQuery.error });
+    }
+
+    const list = await getFeedbackForScan({
+      userId: user.id,
+      scanId: req.params.id,
+      options: {
+        category: parsedQuery.category,
+        outcomeValue: parsedQuery.outcomeValue,
+        limit: parsedQuery.limit,
+        offset: parsedQuery.offset,
+        order: parsedQuery.order,
+      },
+      repo: storage,
+    });
+
+    res.json({
+      scanId: req.params.id,
+      count: list.length,
+      feedback: list.map(sanitizeOutcomeFeedbackForApi),
+    });
+  } catch (err: any) {
+    if (err instanceof OutcomeFeedbackError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
+    console.error('[Outcome Feedback Scan Read Error]:', err?.message || err);
+    res.status(500).json({ error: 'Failed to retrieve scan outcome feedback.' });
+  }
+});
+
+apiRouter.get('/feedback', async (req: Request, res: Response) => {
+  try {
+    const user = await requireAuth(req, res);
+    if (!user) return;
+
+    const parsedQuery = parseFeedbackQueryParams(req);
+    if (!parsedQuery.ok) {
+      return res.status(400).json({ error: parsedQuery.error });
+    }
+
+    let scanId: string | undefined;
+    if (req.query.scanId !== undefined && req.query.scanId !== '') {
+      if (typeof req.query.scanId !== 'string' || !req.query.scanId.trim()) {
+        return res.status(400).json({ error: 'Invalid scanId filter.' });
+      }
+      scanId = req.query.scanId.trim().slice(0, 128);
+    }
+
+    const list = await queryUserFeedback({
+      userId: user.id,
+      options: {
+        scanId,
+        category: parsedQuery.category,
+        outcomeValue: parsedQuery.outcomeValue,
+        limit: parsedQuery.limit,
+        offset: parsedQuery.offset,
+        order: parsedQuery.order,
+      },
+      repo: storage,
+    });
+
+    res.json({
+      count: list.length,
+      feedback: list.map(sanitizeOutcomeFeedbackForApi),
+    });
+  } catch (err: any) {
+    if (err instanceof OutcomeFeedbackError) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
+    console.error('[Outcome Feedback Query Error]:', err?.message || err);
+    res.status(500).json({ error: 'Failed to retrieve outcome feedback.' });
   }
 });
 

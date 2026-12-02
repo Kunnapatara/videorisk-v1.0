@@ -559,6 +559,10 @@ export interface RiskReport {
     framesSampled: number;
     scenesDetected: number;
   };
+  policyVersion?: string | null;
+  policySchemaVersion?: string | null;
+  policySnapshotChecksum?: string | null;
+  policyStatus?: PolicyStatus;
 }
 
 export interface ScanJob {
@@ -588,6 +592,9 @@ export interface ScanJob {
   parentScanId?: string; // For re-scans
   isRescan?: boolean;
   channelProfileSnapshot?: ChannelContextProfile;
+  policyVersion?: string | null;
+  policySnapshotChecksum?: string | null;
+  policyStatus?: PolicyStatus;
 }
 
 export interface ReScanComparison {
@@ -1049,6 +1056,9 @@ export interface DetectionHistoryEvent {
   detectorStatus?: DetectorExecutionStatus | DomainAssessmentStatus | string | null;
   resultStatus: DetectionHistoryStatus;
   processingVersion: string;
+  policyVersion?: string | null;
+  policySnapshotChecksum?: string | null;
+  policyStatus?: PolicyStatus;
   verificationReason?: string | null;
   idempotencyKey: string;
   details?: Record<string, unknown>;
@@ -1071,6 +1081,8 @@ export interface DetectionHistoryInput {
   detectorStatus?: DetectorExecutionStatus | DomainAssessmentStatus | string | null;
   resultStatus: DetectionHistoryStatus;
   processingVersion: string;
+  policyVersion?: string | null;
+  policySnapshotChecksum?: string | null;
   verificationReason?: string | null;
   idempotencyKey: string;
   details?: Record<string, unknown>;
@@ -1084,6 +1096,170 @@ export interface DetectionHistoryQueryOptions {
   resultStatus?: DetectionHistoryStatus;
   startDate?: string;
   endDate?: string;
+  limit?: number;
+  offset?: number;
+  order?: 'asc' | 'desc';
+}
+
+// =============================================================================
+// Moat Foundation Completion: Policy Versioning & Outcome Feedback Types
+// =============================================================================
+
+export type PolicyStatus = 'VERSIONED' | 'LEGACY_UNVERSIONED';
+
+export interface PolicyManifest {
+  policyVersion: string;
+  policySchemaVersion: string;
+  authoritativeDisclaimer: string;
+  evidenceDomains: EvidenceDomain[];
+  detectorMappings: Record<string, string[]>;
+  riskSignalDetectors: string[];
+  versionSeparation: {
+    policySchemaVersion: string;
+    pipelineProcessingVersion: string;
+    evidenceIntegrityHashVersion: number;
+    detectorVersionsNote: string;
+  };
+  rules: {
+    extendedSilenceThresholdSeconds: number;
+    silentAudioRatioThreshold: number;
+    titleClickbaitTriggers: string[];
+    commercialKeywords: string[];
+    commercialDisclosureTerms: string[];
+    thumbnailMaxFileSizeBytes: number;
+    thumbnailStandardAspect: string;
+    overallRiskCriteria: {
+      highWarningsMinCount: number;
+      warningsHighRiskMinCount: number;
+      reusedContentHighRiskMinRatio: number;
+      coreAnalyzerFailurePreventsLowRisk: boolean;
+    };
+    categoryScoringFormulas: {
+      yppMonetization: string;
+      videoMonetization: string;
+      advertiserFriendly: string;
+      copyrightSignals: string;
+    };
+    rescanVerification: {
+      requireSameMediaIdentityForUnmodifiedResolution: boolean;
+      requireRiskSignalDetectorsNoSignalDetected: boolean;
+      unassessedOriginalContributionRatio: null;
+      unassessedTransformationScore: null;
+    };
+    contextAnalyzer: {
+      sensitiveTerms: Array<{
+        term: string;
+        category: string;
+        baseSeverity: 'warning' | 'high';
+        contextPermitted: string[];
+      }>;
+      inferredContexts: string[];
+    };
+  };
+}
+
+export type PolicyIntegrityStatus = 'VERIFIED' | 'CHECKSUM_MISMATCH';
+
+export interface PolicyVersionRecord {
+  versionId: string;
+  schemaVersion: string;
+  manifest: PolicyManifest;
+  snapshotChecksum: string;
+  isActive: boolean;
+  createdAt: string;
+  effectiveAt: string;
+  notes?: string | null;
+  integrityVerified?: boolean;
+  integrityStatus?: PolicyIntegrityStatus;
+  integrityReason?: string;
+}
+
+export interface PolicyVersionCreateInput {
+  versionId: string;
+  schemaVersion?: string;
+  manifest?: PolicyManifest;
+  effectiveAt?: string;
+  activate?: boolean;
+  notes?: string | null;
+}
+
+export interface PolicyVersionSummary {
+  versionId: string;
+  schemaVersion: string;
+  snapshotChecksum: string;
+  isActive: boolean;
+  createdAt: string;
+  effectiveAt: string;
+  notes: string | null;
+  manifest: PolicyManifest;
+  integrityVerified: boolean;
+  integrityStatus: PolicyIntegrityStatus;
+  integrityReason?: string;
+}
+
+export type OutcomeFeedbackCategory =
+  | 'finding_accuracy'
+  | 'recommendation_usefulness'
+  | 'remediation_outcome';
+
+export type FindingAccuracyOutcome =
+  | 'accurate'
+  | 'false_positive'
+  | 'unclear'
+  | 'needs_context';
+
+export type RecommendationUsefulnessOutcome =
+  | 'helpful'
+  | 'partially_helpful'
+  | 'not_helpful';
+
+export type RemediationOutcomeValue =
+  | 'resolved_on_recheck'
+  | 'still_flagged'
+  | 'not_published_yet'
+  | 'published_no_issue'
+  | 'published_limited_or_demonetized';
+
+export type OutcomeFeedbackValue =
+  | FindingAccuracyOutcome
+  | RecommendationUsefulnessOutcome
+  | RemediationOutcomeValue;
+
+export interface OutcomeFeedbackRecord {
+  id: string;
+  userId: string;
+  scanId: string;
+  evidenceId?: string | null;
+  findingId?: string | null;
+  category: OutcomeFeedbackCategory;
+  outcomeValue: OutcomeFeedbackValue;
+  comment?: string | null;
+  policyVersion?: string | null;
+  policySnapshotChecksum?: string | null;
+  policyStatus?: PolicyStatus;
+  idempotencyKey: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OutcomeFeedbackCreateInput {
+  id?: string;
+  userId: string;
+  scanId: string;
+  evidenceId?: string | null;
+  findingId?: string | null;
+  category: OutcomeFeedbackCategory;
+  outcomeValue: OutcomeFeedbackValue;
+  comment?: string | null;
+  policyVersion?: string | null;
+  policySnapshotChecksum?: string | null;
+  idempotencyKey: string;
+}
+
+export interface OutcomeFeedbackQueryOptions {
+  scanId?: string;
+  category?: OutcomeFeedbackCategory;
+  outcomeValue?: OutcomeFeedbackValue;
   limit?: number;
   offset?: number;
   order?: 'asc' | 'desc';

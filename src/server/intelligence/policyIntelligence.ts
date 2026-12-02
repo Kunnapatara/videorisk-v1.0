@@ -16,7 +16,8 @@ import {
   ChannelContextProfile,
   ComparisonOptions,
   DetectorReport,
-  DetectorExecutionStatus
+  DetectorExecutionStatus,
+  PolicyStatus
 } from '../../types';
 import { AudioAnalysisResult } from '../pipeline/audioProcessor';
 import { VideoAnalysisResult } from '../pipeline/videoProcessor';
@@ -50,6 +51,11 @@ export interface IntelligenceInput {
     policyReasoningMs?: number;
     totalProcessingSeconds?: number;
   };
+  policyContext?: {
+    policyVersion?: string | null;
+    policySchemaVersion?: string | null;
+    policySnapshotChecksum?: string | null;
+  } | null;
 }
 
 const AUTHORITATIVE_DISCLAIMER = 
@@ -1317,7 +1323,15 @@ export class PolicyIntelligenceEngine {
         policyReasoningMs: timings?.policyReasoningMs ?? 0,
         framesSampled: input.videoResult.framesSampled,
         scenesDetected: input.videoResult.scenesCount,
-      }
+      },
+      ...(input.policyContext
+        ? {
+            policyVersion: input.policyContext.policyVersion ?? null,
+            policySchemaVersion: input.policyContext.policySchemaVersion ?? null,
+            policySnapshotChecksum: input.policyContext.policySnapshotChecksum ?? null,
+            policyStatus: (input.policyContext.policyVersion ? 'VERSIONED' : 'LEGACY_UNVERSIONED') as PolicyStatus,
+          }
+        : {})
     };
   }
 

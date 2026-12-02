@@ -33,7 +33,14 @@ import {
   EvidenceQueryOptions,
   DetectionHistoryEvent,
   DetectionHistoryInput,
-  DetectionHistoryQueryOptions
+  DetectionHistoryQueryOptions,
+  PolicyVersionRecord,
+  PolicyVersionCreateInput,
+  OutcomeFeedbackCategory,
+  OutcomeFeedbackValue,
+  OutcomeFeedbackRecord,
+  OutcomeFeedbackCreateInput,
+  OutcomeFeedbackQueryOptions
 } from '../../types';
 import { OFFICIAL_PRICING_PLANS } from './pricingCatalogue';
 import { isProductionEnvironment } from '../config/environment';
@@ -53,8 +60,19 @@ import {
   computeEvidenceIntegritySha256V2,
   deriveEvidenceStage,
   evaluateEvidenceIntegrity,
+  resolvePolicyStatus,
   verifyFingerprintPayloadIntegrity
 } from '../services/intelligenceRepositoryService';
+import {
+  POLICY_SCHEMA_VERSION,
+  PolicyVersionImmutabilityError,
+  PolicyVersionValidationError,
+  buildBaselinePolicyVersionRecord,
+  buildCanonicalBaselinePolicyManifest,
+  computePolicySnapshotChecksum,
+  validatePolicyVersionId,
+  verifyPolicyVersionIntegrity
+} from '../intelligence/policyRegistry';
 
 export interface RateLimitStatus {
   allowed: boolean;
@@ -249,6 +267,31 @@ export interface IAnalyticsRepository {
   getFunnelSummary(options?: { startDate?: string; endDate?: string }): Promise<AnalyticsFunnelSummary>;
 }
 
+export interface IPolicyVersionRepository {
+  getActivePolicyVersion(): Promise<PolicyVersionRecord | null>;
+  getPolicyVersion(versionId: string): Promise<PolicyVersionRecord | null>;
+  listPolicyVersions(): Promise<PolicyVersionRecord[]>;
+  createPolicyVersion(input: PolicyVersionCreateInput): Promise<PolicyVersionRecord>;
+  activatePolicyVersion(versionId: string): Promise<PolicyVersionRecord>;
+}
+
+export interface IOutcomeFeedbackRepository {
+  createFeedback(
+    input: OutcomeFeedbackCreateInput
+  ): Promise<{ created: boolean; deduplicated: boolean; feedback: OutcomeFeedbackRecord }>;
+  getFeedbackById(id: string, userId: string): Promise<OutcomeFeedbackRecord | null>;
+  getFeedbackByScan(
+    scanId: string,
+    userId: string,
+    options?: OutcomeFeedbackQueryOptions
+  ): Promise<OutcomeFeedbackRecord[]>;
+  queryFeedbackByUser(
+    userId: string,
+    options?: OutcomeFeedbackQueryOptions
+  ): Promise<OutcomeFeedbackRecord[]>;
+  deleteFeedbackByScan(scanId: string, userId: string): Promise<number>;
+}
+
 export interface IStorageRepository {
   users: IUserRepository;
   uploads: IUploadRepository;
@@ -258,6 +301,8 @@ export interface IStorageRepository {
   evidence: IEvidenceRepository;
   fingerprints: IFingerprintRepository;
   detectionHistory: IDetectionHistoryRepository;
+  policyVersions: IPolicyVersionRepository;
+  outcomeFeedback: IOutcomeFeedbackRepository;
   usage: IUsageRepository;
   billing: IBillingRepository;
   passwordReset: IPasswordResetRepository;
@@ -295,6 +340,8 @@ export class InMemoryStorageRepository implements IStorageRepository {
     evidenceMeta: Record<string, { userId: string; stage: string; integritySha256: string | null; integrityHashVersion?: number | null; metadataJson?: Record<string, unknown>; createdAt: string; updatedAt: string }>;
     fingerprints: Record<string, FingerprintRecord>;
     detectionHistory: DetectionHistoryEvent[];
+    policyVersions: Record<string, PolicyVersionRecord>;
+    outcomeFeedback: OutcomeFeedbackRecord[];
     comparisons: Record<string, ReScanComparison>;
     usage: Array<{ userId: string; scanId: string; durationMinutes: number; creditsDeducted: number; mode: string; timestamp: string }>;
     webhookEvents: Record<string, WebhookEventRecord>;
@@ -325,6 +372,8 @@ export class InMemoryStorageRepository implements IStorageRepository {
       evidenceMeta: {},
       fingerprints: {},
       detectionHistory: [],
+      policyVersions: {},
+      outcomeFeedback: [],
       comparisons: {},
       usage: [],
       webhookEvents: {},
@@ -336,7 +385,20 @@ export class InMemoryStorageRepository implements IStorageRepository {
       billingAuditArchive: [],
     };
     this.load();
+    this.seedBaselinePolicyIfNeeded();
     this.seedDefaultUserIfNeeded();
+  }
+
+  private seedBaselinePolicyIfNeeded() {
+    if (!this.state.policyVersions) {
+      this.state.policyVersions = {};
+    }
+    if (Object.keys(this.state.policyVersions).length > 0) {
+      return;
+    }
+    const baseline = buildBaselinePolicyVersionRecord();
+    this.state.policyVersions[baseline.versionId] = baseline;
+    this.save();
   }
 
   private seedDefaultUserIfNeeded() {
@@ -459,6 +521,8 @@ export class InMemoryStorageRepository implements IStorageRepository {
       evidenceMeta: parsed.evidenceMeta || {},
       fingerprints: parsed.fingerprints || {},
       detectionHistory: Array.isArray(parsed.detectionHistory) ? parsed.detectionHistory : [],
+      policyVersions: parsed.policyVersions || {},
+      outcomeFeedback: Array.isArray(parsed.outcomeFeedback) ? parsed.outcomeFeedback : [],
       comparisons: parsed.comparisons || {},
       usage: parsed.usage || [],
       webhookEvents: parsed.webhookEvents || {},
@@ -827,7 +891,8 @@ export class InMemoryStorageRepository implements IStorageRepository {
             delete state.jobQueue[scanId];
           }
         }
-        // Clean up fingerprints & detectionHistory belonging to user or user scans
+        // Clean up fingerprints, detectionHistory & outcomeFeedback belonging to user or user scans
+        // Note: policyVersions is a global immutable registry and is NEVER deleted during account deletion.
         for (const [fpId, fp] of Object.entries(state.fingerprints || {})) {
           if (fp.userId === userId || userScanIds.has(fp.scanId)) {
             delete state.fingerprints[fpId];
@@ -840,6 +905,9 @@ export class InMemoryStorageRepository implements IStorageRepository {
             parentScanId: dh.parentScanId && userScanIds.has(dh.parentScanId) ? null : dh.parentScanId,
             comparisonScanId: dh.comparisonScanId && userScanIds.has(dh.comparisonScanId) ? null : dh.comparisonScanId,
           }));
+        state.outcomeFeedback = (state.outcomeFeedback || []).filter(
+          (fb) => fb.userId !== userId && !userScanIds.has(fb.scanId)
+        );
         for (const s of Object.values(state.scans || {})) {
           if (s.parentScanId && userScanIds.has(s.parentScanId)) {
             s.parentScanId = undefined;
@@ -897,21 +965,27 @@ export class InMemoryStorageRepository implements IStorageRepository {
 
   public scans: IScanRepository = {
     createScan: async (scan: ScanJob) => {
-      this.state.scans[scan.id] = scan;
+      const normalizedScan: ScanJob = {
+        ...scan,
+        policyVersion: scan.policyVersion ?? null,
+        policySnapshotChecksum: scan.policySnapshotChecksum ?? null,
+        policyStatus: scan.policyStatus || resolvePolicyStatus(scan.policyVersion),
+      };
+      this.state.scans[scan.id] = normalizedScan;
       const user = this.state.users[scan.userId];
       if (user) {
         user.totalScansCount += 1;
       }
       this.save();
-      if (scan.status === 'QUEUED') {
-        await this.queue.enqueueJob(scan.id);
+      if (normalizedScan.status === 'QUEUED') {
+        await this.queue.enqueueJob(normalizedScan.id);
       } else {
         const id = `job_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
         const now = new Date().toISOString();
-        this.state.jobQueue[scan.id] = {
+        this.state.jobQueue[normalizedScan.id] = {
           id,
-          scanId: scan.id,
-          status: scan.status as any,
+          scanId: normalizedScan.id,
+          status: normalizedScan.status as any,
           attempts: 0,
           maxAttempts: 3,
           runAt: now,
@@ -919,13 +993,29 @@ export class InMemoryStorageRepository implements IStorageRepository {
           updatedAt: now,
         };
       }
-      return scan;
+      return normalizedScan;
     },
     getScan: async (id: string) => {
-      return this.state.scans[id] || null;
+      const scan = this.state.scans[id];
+      if (!scan) return null;
+      const policyVersion = scan.policyVersion ?? null;
+      return {
+        ...scan,
+        policyVersion,
+        policySnapshotChecksum: scan.policySnapshotChecksum ?? null,
+        policyStatus: scan.policyStatus || resolvePolicyStatus(policyVersion),
+      };
     },
     getAllScans: async (userId?: string) => {
-      const list = Object.values(this.state.scans);
+      const list = Object.values(this.state.scans).map((scan) => {
+        const policyVersion = scan.policyVersion ?? null;
+        return {
+          ...scan,
+          policyVersion,
+          policySnapshotChecksum: scan.policySnapshotChecksum ?? null,
+          policyStatus: scan.policyStatus || resolvePolicyStatus(policyVersion),
+        };
+      });
       if (userId) {
         return list.filter(s => s.userId === userId).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
       }
@@ -1062,6 +1152,7 @@ export class InMemoryStorageRepository implements IStorageRepository {
             parentScanId: dh.parentScanId === id ? null : dh.parentScanId,
             comparisonScanId: dh.comparisonScanId === id ? null : dh.comparisonScanId,
           }));
+        state.outcomeFeedback = (state.outcomeFeedback || []).filter((fb) => fb.scanId !== id);
         // Clean up or invalidate derived channel intelligence records
         for (const [recId, rec] of Object.entries(state.channelIntelligence || {})) {
           if (rec.sourceScanIds && rec.sourceScanIds.includes(id)) {
@@ -1363,6 +1454,13 @@ export class InMemoryStorageRepository implements IStorageRepository {
             continue;
           }
 
+          const resolvedPolicyVersion = input.policyVersion !== undefined
+            ? input.policyVersion
+            : (scan.policyVersion ?? null);
+          const resolvedPolicyChecksum = input.policySnapshotChecksum !== undefined
+            ? input.policySnapshotChecksum
+            : (scan.policySnapshotChecksum ?? null);
+
           const event: DetectionHistoryEvent = {
             id: input.id || `dh_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
             scanId,
@@ -1378,6 +1476,9 @@ export class InMemoryStorageRepository implements IStorageRepository {
             detectorStatus: input.detectorStatus ?? null,
             resultStatus: input.resultStatus,
             processingVersion: input.processingVersion,
+            policyVersion: resolvedPolicyVersion,
+            policySnapshotChecksum: resolvedPolicyChecksum,
+            policyStatus: resolvePolicyStatus(resolvedPolicyVersion),
             verificationReason: input.verificationReason ?? null,
             idempotencyKey: input.idempotencyKey.trim(),
             details: input.details,
@@ -1427,8 +1528,227 @@ export class InMemoryStorageRepository implements IStorageRepository {
         return order === 'asc' ? cmp : -cmp;
       });
 
-      return filtered.slice(offset, offset + limit);
+      const mapped = filtered.slice(offset, offset + limit).map((ev) => ({
+        ...ev,
+        policyVersion: ev.policyVersion ?? null,
+        policySnapshotChecksum: ev.policySnapshotChecksum ?? null,
+        policyStatus: ev.policyStatus || resolvePolicyStatus(ev.policyVersion),
+      }));
+
+      return mapped;
     }
+  };
+
+  private buildVerifiedInMemoryPolicyRecord(record: PolicyVersionRecord): PolicyVersionRecord {
+    const cloned: PolicyVersionRecord = {
+      ...record,
+      manifest: JSON.parse(JSON.stringify(record.manifest)),
+    };
+    const integrity = verifyPolicyVersionIntegrity(cloned);
+    return {
+      ...cloned,
+      integrityVerified: integrity.integrityVerified,
+      integrityStatus: integrity.integrityStatus,
+      ...(integrity.integrityReason ? { integrityReason: integrity.integrityReason } : {}),
+    };
+  }
+
+  public policyVersions: IPolicyVersionRepository = {
+    getActivePolicyVersion: async (): Promise<PolicyVersionRecord | null> => {
+      const active = Object.values(this.state.policyVersions || {}).find((p) => p.isActive);
+      return active ? this.buildVerifiedInMemoryPolicyRecord(active) : null;
+    },
+    getPolicyVersion: async (versionId: string): Promise<PolicyVersionRecord | null> => {
+      if (!versionId || !versionId.trim()) return null;
+      const found = this.state.policyVersions?.[versionId.trim()];
+      return found ? this.buildVerifiedInMemoryPolicyRecord(found) : null;
+    },
+    listPolicyVersions: async (): Promise<PolicyVersionRecord[]> => {
+      return Object.values(this.state.policyVersions || {})
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.versionId.localeCompare(a.versionId))
+        .map((p) => this.buildVerifiedInMemoryPolicyRecord(p));
+    },
+    createPolicyVersion: async (input: PolicyVersionCreateInput): Promise<PolicyVersionRecord> => {
+      const versionId = validatePolicyVersionId(input.versionId);
+      const schemaVersion = input.schemaVersion?.trim() || POLICY_SCHEMA_VERSION;
+      const manifest = input.manifest
+        ? JSON.parse(JSON.stringify(input.manifest))
+        : buildCanonicalBaselinePolicyManifest({ policyVersion: versionId, schemaVersion });
+
+      if (manifest.policyVersion !== versionId || manifest.policySchemaVersion !== schemaVersion) {
+        throw new PolicyVersionValidationError(
+          `Policy manifest metadata (${manifest.policyVersion}/${manifest.policySchemaVersion}) must match (${versionId}/${schemaVersion}).`
+        );
+      }
+
+      const snapshotChecksum = computePolicySnapshotChecksum(manifest);
+      const now = new Date().toISOString();
+      const effectiveAt = input.effectiveAt?.trim() || now;
+
+      return await this.runTransaction(async (state) => {
+        if (!state.policyVersions) state.policyVersions = {};
+        if (state.policyVersions[versionId]) {
+          throw new PolicyVersionImmutabilityError(
+            `Policy version '${versionId}' already exists and is immutable.`
+          );
+        }
+
+        const shouldActivate = Boolean(input.activate);
+        if (shouldActivate) {
+          for (const existing of Object.values(state.policyVersions as Record<string, PolicyVersionRecord>)) {
+            existing.isActive = false;
+          }
+        }
+
+        const record: PolicyVersionRecord = {
+          versionId,
+          schemaVersion,
+          manifest,
+          snapshotChecksum,
+          isActive: shouldActivate,
+          createdAt: now,
+          effectiveAt,
+          notes: input.notes ?? null,
+        };
+        state.policyVersions[versionId] = record;
+        return this.buildVerifiedInMemoryPolicyRecord(record);
+      });
+    },
+    activatePolicyVersion: async (versionId: string): Promise<PolicyVersionRecord> => {
+      const cleanId = validatePolicyVersionId(versionId);
+      return await this.runTransaction(async (state) => {
+        if (!state.policyVersions || !state.policyVersions[cleanId]) {
+          throw new PolicyVersionValidationError(`Policy version '${cleanId}' not found.`);
+        }
+        for (const rec of Object.values(state.policyVersions as Record<string, PolicyVersionRecord>)) {
+          rec.isActive = rec.versionId === cleanId;
+        }
+        return this.buildVerifiedInMemoryPolicyRecord(state.policyVersions[cleanId]);
+      });
+    },
+  };
+
+  public outcomeFeedback: IOutcomeFeedbackRepository = {
+    createFeedback: async (
+      input: OutcomeFeedbackCreateInput
+    ): Promise<{ created: boolean; deduplicated: boolean; feedback: OutcomeFeedbackRecord }> => {
+      return await this.runTransaction(async (state) => {
+        const scan = state.scans[input.scanId];
+        if (!scan) {
+          throw new Error(`Cannot save feedback: scan ${input.scanId} not found`);
+        }
+        if (scan.userId !== input.userId) {
+          throw new Error(`Tenant boundary violation: feedback userId ${input.userId} does not match scan owner ${scan.userId}`);
+        }
+        if (!Array.isArray(state.outcomeFeedback)) {
+          state.outcomeFeedback = [];
+        }
+
+        const cleanIdem = input.idempotencyKey.trim();
+        const existing = state.outcomeFeedback.find(
+          (fb) => fb.userId === input.userId && fb.idempotencyKey === cleanIdem
+        );
+        if (existing) {
+          return {
+            created: false,
+            deduplicated: true,
+            feedback: {
+              ...existing,
+              policyStatus: existing.policyStatus || resolvePolicyStatus(existing.policyVersion),
+            },
+          };
+        }
+
+        const now = new Date().toISOString();
+        const policyVersion = input.policyVersion !== undefined
+          ? input.policyVersion
+          : (scan.policyVersion ?? null);
+        const policySnapshotChecksum = input.policySnapshotChecksum !== undefined
+          ? input.policySnapshotChecksum
+          : (scan.policySnapshotChecksum ?? null);
+
+        const record: OutcomeFeedbackRecord = {
+          id: input.id || `fb_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+          userId: scan.userId,
+          scanId: scan.id,
+          evidenceId: input.evidenceId ?? null,
+          findingId: input.findingId ?? null,
+          category: input.category,
+          outcomeValue: input.outcomeValue,
+          comment: input.comment ?? null,
+          policyVersion,
+          policySnapshotChecksum,
+          policyStatus: resolvePolicyStatus(policyVersion),
+          idempotencyKey: cleanIdem,
+          createdAt: now,
+          updatedAt: now,
+        };
+        state.outcomeFeedback.push(record);
+        return { created: true, deduplicated: false, feedback: record };
+      });
+    },
+    getFeedbackById: async (id: string, userId: string): Promise<OutcomeFeedbackRecord | null> => {
+      if (!userId || !userId.trim()) return null;
+      const found = (this.state.outcomeFeedback || []).find(
+        (fb) => fb.id === id && fb.userId === userId
+      );
+      if (!found) return null;
+      return {
+        ...found,
+        policyVersion: found.policyVersion ?? null,
+        policySnapshotChecksum: found.policySnapshotChecksum ?? null,
+        policyStatus: found.policyStatus || resolvePolicyStatus(found.policyVersion),
+      };
+    },
+    getFeedbackByScan: async (
+      scanId: string,
+      userId: string,
+      options: OutcomeFeedbackQueryOptions = {}
+    ): Promise<OutcomeFeedbackRecord[]> => {
+      if (!userId || !userId.trim()) return [];
+      const scan = this.state.scans[scanId];
+      if (!scan || scan.userId !== userId) return [];
+      return this.outcomeFeedback.queryFeedbackByUser(userId, { ...options, scanId });
+    },
+    queryFeedbackByUser: async (
+      userId: string,
+      options: OutcomeFeedbackQueryOptions = {}
+    ): Promise<OutcomeFeedbackRecord[]> => {
+      if (!userId || !userId.trim()) return [];
+      const limit = Math.min(200, Math.max(1, Math.trunc(options.limit ?? 100)));
+      const offset = Math.max(0, Math.trunc(options.offset ?? 0));
+      const order = options.order === 'asc' ? 'asc' : 'desc';
+
+      const filtered = (this.state.outcomeFeedback || []).filter((fb) => {
+        if (fb.userId !== userId) return false;
+        if (options.scanId && fb.scanId !== options.scanId) return false;
+        if (options.category && fb.category !== options.category) return false;
+        if (options.outcomeValue && fb.outcomeValue !== options.outcomeValue) return false;
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        const cmp = a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id);
+        return order === 'asc' ? cmp : -cmp;
+      });
+
+      return filtered.slice(offset, offset + limit).map((fb) => ({
+        ...fb,
+        policyVersion: fb.policyVersion ?? null,
+        policySnapshotChecksum: fb.policySnapshotChecksum ?? null,
+        policyStatus: fb.policyStatus || resolvePolicyStatus(fb.policyVersion),
+      }));
+    },
+    deleteFeedbackByScan: async (scanId: string, userId: string): Promise<number> => {
+      if (!userId || !userId.trim()) return 0;
+      return await this.runTransaction(async (state) => {
+        const before = (state.outcomeFeedback || []).length;
+        state.outcomeFeedback = (state.outcomeFeedback || []).filter(
+          (fb) => !(fb.scanId === scanId && fb.userId === userId)
+        );
+        return before - state.outcomeFeedback.length;
+      });
+    },
   };
 
   public usage: IUsageRepository = {

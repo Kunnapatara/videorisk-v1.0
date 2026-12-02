@@ -36,7 +36,14 @@ import {
   EvidenceQueryOptions,
   DetectionHistoryEvent,
   DetectionHistoryInput,
-  DetectionHistoryQueryOptions
+  DetectionHistoryQueryOptions,
+  PolicyVersionRecord,
+  PolicyVersionCreateInput,
+  OutcomeFeedbackCategory,
+  OutcomeFeedbackValue,
+  OutcomeFeedbackRecord,
+  OutcomeFeedbackCreateInput,
+  OutcomeFeedbackQueryOptions
 } from '../../types';
 import { OFFICIAL_PRICING_PLANS } from './pricingCatalogue';
 import {
@@ -46,6 +53,8 @@ import {
   IEvidenceRepository,
   IFingerprintRepository,
   IDetectionHistoryRepository,
+  IPolicyVersionRepository,
+  IOutcomeFeedbackRepository,
   IUsageRepository,
   IUploadRepository,
   IBillingRepository,
@@ -83,9 +92,21 @@ import {
   computeEvidenceIntegritySha256V2,
   deriveEvidenceStage,
   evaluateEvidenceIntegrity,
+  resolvePolicyStatus,
   stableSerialize,
   verifyFingerprintPayloadIntegrity,
 } from '../services/intelligenceRepositoryService';
+import {
+  POLICY_SCHEMA_VERSION,
+  PolicyVersionImmutabilityError,
+  PolicyVersionValidationError,
+  buildBaselinePolicyVersionRecord,
+  buildCanonicalBaselinePolicyManifest,
+  computePolicySnapshotChecksum,
+  serializeCanonicalPolicyManifest,
+  validatePolicyVersionId,
+  verifyPolicyVersionIntegrity,
+} from '../intelligence/policyRegistry';
 
 export interface MigrationRecord {
   version: number;
@@ -136,6 +157,7 @@ export class SqliteStorageRepository implements IStorageRepository {
     this.db = new DatabaseSync(this.dbPath);
     this.initPragmas();
     this.runMigrations();
+    this.seedBaselinePolicyVersionIfNeeded();
     this.seedDefaultUsersIfNeeded();
   }
 
@@ -1170,6 +1192,157 @@ export class SqliteStorageRepository implements IStorageRepository {
         throw new Error(`Failed to apply migration 14: ${err}`);
       }
     }
+
+    // Migration 15: Immutable Policy Version Registry & scan/history policy attribution
+    if (!appliedVersions.has(15)) {
+      this.db.exec('BEGIN IMMEDIATE;');
+      try {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS policy_versions (
+            version_id TEXT PRIMARY KEY,
+            schema_version TEXT NOT NULL,
+            manifest_json TEXT NOT NULL,
+            snapshot_checksum TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 0 CHECK (is_active IN (0, 1)),
+            created_at TEXT NOT NULL,
+            effective_at TEXT NOT NULL,
+            notes TEXT
+          );
+          CREATE INDEX IF NOT EXISTS idx_policy_versions_active
+            ON policy_versions(is_active);
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_policy_versions_single_active
+            ON policy_versions(is_active) WHERE is_active = 1;
+          CREATE INDEX IF NOT EXISTS idx_policy_versions_checksum
+            ON policy_versions(snapshot_checksum);
+          CREATE INDEX IF NOT EXISTS idx_policy_versions_created
+            ON policy_versions(created_at, version_id);
+
+          CREATE TRIGGER IF NOT EXISTS trg_policy_versions_immutable_update
+          BEFORE UPDATE ON policy_versions
+          FOR EACH ROW
+          WHEN
+            NEW.version_id != OLD.version_id
+            OR NEW.schema_version != OLD.schema_version
+            OR NEW.manifest_json != OLD.manifest_json
+            OR NEW.snapshot_checksum != OLD.snapshot_checksum
+            OR NEW.created_at != OLD.created_at
+            OR NEW.effective_at != OLD.effective_at
+            OR NEW.notes IS NOT OLD.notes
+          BEGIN
+            SELECT RAISE(ABORT, 'policy_versions records are immutable; create a new version instead of mutating an existing record');
+          END;
+
+          CREATE TRIGGER IF NOT EXISTS trg_policy_versions_prevent_delete
+          BEFORE DELETE ON policy_versions
+          BEGIN
+            SELECT RAISE(ABORT, 'policy_versions records are immutable and cannot be deleted');
+          END;
+        `);
+
+        const scanCols = new Set<string>(
+          (this.db.prepare('PRAGMA table_info(scans)').all() as Array<{ name: string }>).map(c => c.name)
+        );
+        if (!scanCols.has('policy_version')) {
+          this.db.exec('ALTER TABLE scans ADD COLUMN policy_version TEXT;');
+        }
+        if (!scanCols.has('policy_snapshot_checksum')) {
+          this.db.exec('ALTER TABLE scans ADD COLUMN policy_snapshot_checksum TEXT;');
+        }
+        this.db.exec(`
+          CREATE INDEX IF NOT EXISTS idx_scans_policy_version
+            ON scans(policy_version);
+        `);
+
+        const historyCols = new Set<string>(
+          (this.db.prepare('PRAGMA table_info(detection_history)').all() as Array<{ name: string }>).map(c => c.name)
+        );
+        if (!historyCols.has('policy_version')) {
+          this.db.exec('ALTER TABLE detection_history ADD COLUMN policy_version TEXT;');
+        }
+        if (!historyCols.has('policy_snapshot_checksum')) {
+          this.db.exec('ALTER TABLE detection_history ADD COLUMN policy_snapshot_checksum TEXT;');
+        }
+        this.db.exec(`
+          CREATE INDEX IF NOT EXISTS idx_detection_history_policy_version
+            ON detection_history(policy_version);
+        `);
+
+        this.db.exec(`
+          INSERT INTO schema_migrations (version, name, applied_at)
+          VALUES (15, '015_policy_versioning', datetime('now'));
+        `);
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        this.db.exec('ROLLBACK;');
+        throw new Error(`Failed to apply migration 15: ${err}`);
+      }
+    }
+
+    // Migration 16: Dedicated, tenant-scoped Outcome Feedback repository
+    if (!appliedVersions.has(16)) {
+      this.db.exec('BEGIN IMMEDIATE;');
+      try {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS outcome_feedback (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+            evidence_id TEXT,
+            finding_id TEXT,
+            category TEXT NOT NULL CHECK (category IN ('finding_accuracy', 'recommendation_usefulness', 'remediation_outcome')),
+            outcome_value TEXT NOT NULL CHECK (outcome_value IN (
+              'accurate', 'false_positive', 'unclear', 'needs_context',
+              'helpful', 'partially_helpful', 'not_helpful',
+              'resolved_on_recheck', 'still_flagged', 'not_published_yet', 'published_no_issue', 'published_limited_or_demonetized'
+            )),
+            comment TEXT,
+            policy_version TEXT,
+            policy_snapshot_checksum TEXT,
+            idempotency_key TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+          );
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_outcome_feedback_idempotency
+            ON outcome_feedback(user_id, idempotency_key);
+          CREATE INDEX IF NOT EXISTS idx_outcome_feedback_scan_created
+            ON outcome_feedback(scan_id, created_at);
+          CREATE INDEX IF NOT EXISTS idx_outcome_feedback_user_created
+            ON outcome_feedback(user_id, created_at);
+          CREATE INDEX IF NOT EXISTS idx_outcome_feedback_policy
+            ON outcome_feedback(policy_version);
+
+          INSERT INTO schema_migrations (version, name, applied_at)
+          VALUES (16, '016_outcome_feedback', datetime('now'));
+        `);
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        this.db.exec('ROLLBACK;');
+        throw new Error(`Failed to apply migration 16: ${err}`);
+      }
+    }
+  }
+
+  private seedBaselinePolicyVersionIfNeeded() {
+    const count = (this.db.prepare('SELECT COUNT(*) as count FROM policy_versions').get() as { count: number }).count;
+    if (count > 0) return;
+
+    const baseline = buildBaselinePolicyVersionRecord();
+    const manifestJson = serializeCanonicalPolicyManifest(baseline.manifest);
+    this.db.prepare(`
+      INSERT OR IGNORE INTO policy_versions (
+        version_id, schema_version, manifest_json, snapshot_checksum,
+        is_active, created_at, effective_at, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      baseline.versionId,
+      baseline.schemaVersion,
+      manifestJson,
+      baseline.snapshotChecksum,
+      baseline.isActive ? 1 : 0,
+      baseline.createdAt,
+      baseline.effectiveAt,
+      baseline.notes ?? null
+    );
   }
 
   private seedDefaultUsersIfNeeded() {
@@ -1536,16 +1709,18 @@ export class SqliteStorageRepository implements IStorageRepository {
         const acctKey = `acct_${crypto.createHash('sha256').update(normalizedEmail).digest('hex').slice(0, 32)}`;
         db.prepare('DELETE FROM rate_limits WHERE key = ? OR key = ?').run(`user_${userId}`, acctKey);
 
-        // 7. Purge comparisons referencing user scans as original_scan_id
+        // 7. Purge comparisons referencing user scans as original_scan_id & outcome_feedback
         db.prepare(`
           DELETE FROM comparisons
           WHERE original_scan_id IN (SELECT id FROM scans WHERE user_id = ?)
              OR revised_scan_id IN (SELECT id FROM scans WHERE user_id = ?)
         `).run(userId, userId);
+        db.prepare('DELETE FROM outcome_feedback WHERE user_id = ?').run(userId);
 
         // 8. Delete user row (cascades atomically to sessions, password_resets, uploads, channel_profiles,
-        //    channel_intelligence, scans -> job_queue/reports/evidence/comparisons, usage_ledger,
-        //    credit_transactions, subscriptions, stripe_payments)
+        //    channel_intelligence, scans -> job_queue/reports/evidence/comparisons/video_fingerprints/detection_history/outcome_feedback,
+        //    usage_ledger, credit_transactions, subscriptions, stripe_payments).
+        //    Note: global policy_versions are NEVER deleted during account deletion.
         const delRes = db.prepare('DELETE FROM users WHERE id = ?').run(userId);
         result = {
           deleted: Number(delRes.changes) > 0,
@@ -1822,13 +1997,15 @@ export class SqliteStorageRepository implements IStorageRepository {
           thumbnail_path, thumbnail_filename, thumbnail_metadata_json, proxy_path, scan_mode,
           status, current_stage, completed_stages_json, credits_used, credits_deducted,
           credits_refunded, credits_refunded_amount, metadata_json, benchmark_metrics_json,
-          error, parent_scan_id, is_rescan, created_at, completed_at
+          error, parent_scan_id, is_rescan, policy_version, policy_snapshot_checksum,
+          created_at, completed_at
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
-          ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?,
+          ?, ?
         )
       `).run(
         scan.id,
@@ -1855,6 +2032,8 @@ export class SqliteStorageRepository implements IStorageRepository {
         scan.error || null,
         scan.parentScanId || null,
         scan.isRescan ? 1 : 0,
+        scan.policyVersion || null,
+        scan.policySnapshotChecksum || null,
         scan.createdAt,
         scan.completedAt || null
       );
@@ -1918,6 +2097,8 @@ export class SqliteStorageRepository implements IStorageRepository {
         if (updates.thumbnailMetadata !== undefined) { fields.push('thumbnail_metadata_json = ?'); values.push(JSON.stringify(updates.thumbnailMetadata)); }
         if (updates.error !== undefined) { fields.push('error = ?'); values.push(updates.error); }
         if (updates.completedAt !== undefined) { fields.push('completed_at = ?'); values.push(updates.completedAt); }
+        if (updates.policyVersion !== undefined) { fields.push('policy_version = ?'); values.push(updates.policyVersion); }
+        if (updates.policySnapshotChecksum !== undefined) { fields.push('policy_snapshot_checksum = ?'); values.push(updates.policySnapshotChecksum); }
 
         if (fields.length > 0) {
           values.push(id);
@@ -2130,6 +2311,7 @@ export class SqliteStorageRepository implements IStorageRepository {
           WHERE (parent_scan_id = ? OR comparison_scan_id = ?) AND scan_id != ?
         `).run(id, id, id, id, id);
         db.prepare('DELETE FROM detection_history WHERE scan_id = ?').run(id);
+        db.prepare('DELETE FROM outcome_feedback WHERE scan_id = ?').run(id);
 
         const res = db.prepare('DELETE FROM scans WHERE id = ?').run(id);
         deleted = Number(res.changes) > 0;
@@ -2176,7 +2358,10 @@ export class SqliteStorageRepository implements IStorageRepository {
       completedAt: row.completed_at || undefined,
       error: row.error || undefined,
       parentScanId: row.parent_scan_id || undefined,
-      isRescan: Boolean(row.is_rescan)
+      isRescan: Boolean(row.is_rescan),
+      policyVersion: row.policy_version || null,
+      policySnapshotChecksum: row.policy_snapshot_checksum || null,
+      policyStatus: resolvePolicyStatus(row.policy_version),
     };
   }
 
@@ -2804,7 +2989,11 @@ export class SqliteStorageRepository implements IStorageRepository {
 
       await this.runTransaction(db => {
         this.validateLeaseFence(db, scanId, leaseToken);
-        const scanRow = db.prepare('SELECT user_id FROM scans WHERE id = ?').get(scanId) as { user_id: string } | undefined;
+        const scanRow = db.prepare('SELECT user_id, policy_version, policy_snapshot_checksum FROM scans WHERE id = ?').get(scanId) as {
+          user_id: string;
+          policy_version?: string | null;
+          policy_snapshot_checksum?: string | null;
+        } | undefined;
         if (!scanRow) {
           throw new Error(`Cannot append detection history: scan ${scanId} not found`);
         }
@@ -2815,9 +3004,9 @@ export class SqliteStorageRepository implements IStorageRepository {
             id, scan_id, user_id, parent_scan_id, comparison_scan_id,
             fingerprint_id, evidence_id, evidence_ids_json,
             detection_type, detection_key, detector_name, detector_status,
-            result_status, processing_version, verification_reason,
-            idempotency_key, details_json, detected_at, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            result_status, processing_version, policy_version, policy_snapshot_checksum,
+            verification_reason, idempotency_key, details_json, detected_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(idempotency_key) DO NOTHING
         `);
 
@@ -2840,6 +3029,13 @@ export class SqliteStorageRepository implements IStorageRepository {
           const id = input.id || `dh_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
           const detectedAt = input.detectedAt || now;
           const cleanKey = input.idempotencyKey.trim();
+          const resolvedPolicyVersion = input.policyVersion !== undefined
+            ? (input.policyVersion || null)
+            : (scanRow.policy_version || null);
+          const resolvedPolicyChecksum = input.policySnapshotChecksum !== undefined
+            ? (input.policySnapshotChecksum || null)
+            : (scanRow.policy_snapshot_checksum || null);
+
           const res = insertStmt.run(
             id,
             scanId,
@@ -2855,6 +3051,8 @@ export class SqliteStorageRepository implements IStorageRepository {
             input.detectorStatus || null,
             input.resultStatus,
             input.processingVersion,
+            resolvedPolicyVersion,
+            resolvedPolicyChecksum,
             input.verificationReason || null,
             cleanKey,
             input.details !== undefined ? JSON.stringify(input.details) : null,
@@ -2881,6 +3079,9 @@ export class SqliteStorageRepository implements IStorageRepository {
               detectorStatus: input.detectorStatus ?? null,
               resultStatus: input.resultStatus,
               processingVersion: input.processingVersion,
+              policyVersion: resolvedPolicyVersion,
+              policySnapshotChecksum: resolvedPolicyChecksum,
+              policyStatus: resolvePolicyStatus(resolvedPolicyVersion),
               verificationReason: input.verificationReason ?? null,
               idempotencyKey: cleanKey,
               details: input.details,
@@ -2986,11 +3187,298 @@ export class SqliteStorageRepository implements IStorageRepository {
       detectorStatus: row.detector_status || null,
       resultStatus: row.result_status,
       processingVersion: row.processing_version,
+      policyVersion: row.policy_version || null,
+      policySnapshotChecksum: row.policy_snapshot_checksum || null,
+      policyStatus: resolvePolicyStatus(row.policy_version),
       verificationReason: row.verification_reason || null,
       idempotencyKey: row.idempotency_key,
       details,
       detectedAt: row.detected_at,
       createdAt: row.created_at,
+    };
+  }
+
+  // -------------------------------------------------------------
+  // POLICY VERSION REGISTRY (MIGRATION 015)
+  // -------------------------------------------------------------
+  public policyVersions: IPolicyVersionRepository = {
+    getActivePolicyVersion: async (): Promise<PolicyVersionRecord | null> => {
+      const row = this.db.prepare('SELECT * FROM policy_versions WHERE is_active = 1 LIMIT 1').get() as any;
+      if (!row) return null;
+      return this.mapPolicyVersionRow(row);
+    },
+
+    getPolicyVersion: async (versionId: string): Promise<PolicyVersionRecord | null> => {
+      if (!versionId || !versionId.trim()) return null;
+      const row = this.db.prepare('SELECT * FROM policy_versions WHERE version_id = ?').get(versionId.trim()) as any;
+      if (!row) return null;
+      return this.mapPolicyVersionRow(row);
+    },
+
+    listPolicyVersions: async (): Promise<PolicyVersionRecord[]> => {
+      const rows = this.db
+        .prepare('SELECT * FROM policy_versions ORDER BY created_at DESC, version_id DESC')
+        .all() as any[];
+      return rows.map((r) => this.mapPolicyVersionRow(r));
+    },
+
+    createPolicyVersion: async (input: PolicyVersionCreateInput): Promise<PolicyVersionRecord> => {
+      const versionId = validatePolicyVersionId(input.versionId);
+      const schemaVersion = input.schemaVersion?.trim() || POLICY_SCHEMA_VERSION;
+      const manifest = input.manifest
+        ? JSON.parse(JSON.stringify(input.manifest))
+        : buildCanonicalBaselinePolicyManifest({ policyVersion: versionId, schemaVersion });
+
+      if (manifest.policyVersion !== versionId || manifest.policySchemaVersion !== schemaVersion) {
+        throw new PolicyVersionValidationError(
+          `Policy manifest metadata (${manifest.policyVersion}/${manifest.policySchemaVersion}) must match (${versionId}/${schemaVersion}).`
+        );
+      }
+
+      const manifestJson = serializeCanonicalPolicyManifest(manifest);
+      const snapshotChecksum = computePolicySnapshotChecksum(manifest);
+      const now = new Date().toISOString();
+      const effectiveAt = input.effectiveAt?.trim() || now;
+      const shouldActivate = Boolean(input.activate);
+
+      await this.runTransaction((db) => {
+        const existing = db
+          .prepare('SELECT version_id FROM policy_versions WHERE version_id = ?')
+          .get(versionId) as { version_id: string } | undefined;
+        if (existing) {
+          throw new PolicyVersionImmutabilityError(
+            `Policy version '${versionId}' already exists and is immutable.`
+          );
+        }
+
+        if (shouldActivate) {
+          db.prepare('UPDATE policy_versions SET is_active = 0 WHERE is_active = 1').run();
+        }
+
+        db.prepare(`
+          INSERT INTO policy_versions (
+            version_id, schema_version, manifest_json, snapshot_checksum,
+            is_active, created_at, effective_at, notes
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          versionId,
+          schemaVersion,
+          manifestJson,
+          snapshotChecksum,
+          shouldActivate ? 1 : 0,
+          now,
+          effectiveAt,
+          input.notes ?? null
+        );
+      });
+
+      return (await this.policyVersions.getPolicyVersion(versionId))!;
+    },
+
+    activatePolicyVersion: async (versionId: string): Promise<PolicyVersionRecord> => {
+      const cleanId = validatePolicyVersionId(versionId);
+      await this.runTransaction((db) => {
+        const existing = db
+          .prepare('SELECT version_id FROM policy_versions WHERE version_id = ?')
+          .get(cleanId) as { version_id: string } | undefined;
+        if (!existing) {
+          throw new PolicyVersionValidationError(`Policy version '${cleanId}' not found.`);
+        }
+        db.prepare('UPDATE policy_versions SET is_active = 0 WHERE is_active = 1').run();
+        db.prepare('UPDATE policy_versions SET is_active = 1 WHERE version_id = ?').run(cleanId);
+      });
+      return (await this.policyVersions.getPolicyVersion(cleanId))!;
+    },
+  };
+
+  private mapPolicyVersionRow(row: any): PolicyVersionRecord {
+    let manifest: any = null;
+    try {
+      manifest = JSON.parse(row.manifest_json);
+    } catch {
+      manifest = null;
+    }
+    const baseRecord: PolicyVersionRecord = {
+      versionId: row.version_id,
+      schemaVersion: row.schema_version,
+      manifest,
+      snapshotChecksum: row.snapshot_checksum,
+      isActive: Number(row.is_active) === 1,
+      createdAt: row.created_at,
+      effectiveAt: row.effective_at,
+      notes: row.notes ?? null,
+    };
+    const integrity = verifyPolicyVersionIntegrity(baseRecord);
+    return {
+      ...baseRecord,
+      integrityVerified: integrity.integrityVerified,
+      integrityStatus: integrity.integrityStatus,
+      ...(integrity.integrityReason ? { integrityReason: integrity.integrityReason } : {}),
+    };
+  }
+
+  // -------------------------------------------------------------
+  // OUTCOME FEEDBACK REPOSITORY (MIGRATION 016)
+  // -------------------------------------------------------------
+  public outcomeFeedback: IOutcomeFeedbackRepository = {
+    createFeedback: async (
+      input: OutcomeFeedbackCreateInput
+    ): Promise<{ created: boolean; deduplicated: boolean; feedback: OutcomeFeedbackRecord }> => {
+      let result: { created: boolean; deduplicated: boolean; feedback: OutcomeFeedbackRecord } | null = null;
+
+      await this.runTransaction((db) => {
+        const scanRow = db
+          .prepare('SELECT id, user_id, policy_version, policy_snapshot_checksum FROM scans WHERE id = ?')
+          .get(input.scanId) as {
+            id: string;
+            user_id: string;
+            policy_version?: string | null;
+            policy_snapshot_checksum?: string | null;
+          } | undefined;
+
+        if (!scanRow) {
+          throw new Error(`Cannot save feedback: scan ${input.scanId} not found`);
+        }
+        if (scanRow.user_id !== input.userId) {
+          throw new Error(`Tenant boundary violation: feedback userId ${input.userId} does not match scan owner ${scanRow.user_id}`);
+        }
+
+        const cleanIdem = input.idempotencyKey.trim();
+        const existingRow = db
+          .prepare('SELECT * FROM outcome_feedback WHERE user_id = ? AND idempotency_key = ?')
+          .get(scanRow.user_id, cleanIdem) as any;
+        if (existingRow) {
+          result = {
+            created: false,
+            deduplicated: true,
+            feedback: this.mapOutcomeFeedbackRow(existingRow),
+          };
+          return;
+        }
+
+        const id = input.id || `fb_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+        const now = new Date().toISOString();
+        const policyVersion = input.policyVersion !== undefined
+          ? (input.policyVersion || null)
+          : (scanRow.policy_version || null);
+        const policySnapshotChecksum = input.policySnapshotChecksum !== undefined
+          ? (input.policySnapshotChecksum || null)
+          : (scanRow.policy_snapshot_checksum || null);
+
+        db.prepare(`
+          INSERT INTO outcome_feedback (
+            id, user_id, scan_id, evidence_id, finding_id,
+            category, outcome_value, comment, policy_version, policy_snapshot_checksum,
+            idempotency_key, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          id,
+          scanRow.user_id,
+          scanRow.id,
+          input.evidenceId || null,
+          input.findingId || null,
+          input.category,
+          input.outcomeValue,
+          input.comment ?? null,
+          policyVersion,
+          policySnapshotChecksum,
+          cleanIdem,
+          now,
+          now
+        );
+
+        const inserted = db.prepare('SELECT * FROM outcome_feedback WHERE id = ?').get(id) as any;
+        result = {
+          created: true,
+          deduplicated: false,
+          feedback: this.mapOutcomeFeedbackRow(inserted),
+        };
+      });
+
+      return result!;
+    },
+
+    getFeedbackById: async (id: string, userId: string): Promise<OutcomeFeedbackRecord | null> => {
+      if (!userId || !userId.trim()) return null;
+      const row = this.db
+        .prepare('SELECT * FROM outcome_feedback WHERE id = ? AND user_id = ?')
+        .get(id, userId) as any;
+      if (!row) return null;
+      return this.mapOutcomeFeedbackRow(row);
+    },
+
+    getFeedbackByScan: async (
+      scanId: string,
+      userId: string,
+      options: OutcomeFeedbackQueryOptions = {}
+    ): Promise<OutcomeFeedbackRecord[]> => {
+      if (!userId || !userId.trim()) return [];
+      const scanRow = this.db.prepare('SELECT user_id FROM scans WHERE id = ?').get(scanId) as { user_id: string } | undefined;
+      if (!scanRow || scanRow.user_id !== userId) return [];
+      return this.outcomeFeedback.queryFeedbackByUser(userId, { ...options, scanId });
+    },
+
+    queryFeedbackByUser: async (
+      userId: string,
+      options: OutcomeFeedbackQueryOptions = {}
+    ): Promise<OutcomeFeedbackRecord[]> => {
+      if (!userId || !userId.trim()) return [];
+      const limit = Math.min(200, Math.max(1, Math.trunc(options.limit ?? 100)));
+      const offset = Math.max(0, Math.trunc(options.offset ?? 0));
+      const orderDir = options.order === 'asc' ? 'ASC' : 'DESC';
+
+      const conditions: string[] = ['user_id = ?'];
+      const params: Array<string | number> = [userId];
+
+      if (options.scanId) {
+        conditions.push('scan_id = ?');
+        params.push(options.scanId);
+      }
+      if (options.category) {
+        conditions.push('category = ?');
+        params.push(options.category);
+      }
+      if (options.outcomeValue) {
+        conditions.push('outcome_value = ?');
+        params.push(options.outcomeValue);
+      }
+
+      const rows = this.db.prepare(`
+        SELECT * FROM outcome_feedback
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY created_at ${orderDir}, id ${orderDir}
+        LIMIT ? OFFSET ?
+      `).all(...params, limit, offset) as any[];
+
+      return rows.map((r) => this.mapOutcomeFeedbackRow(r));
+    },
+
+    deleteFeedbackByScan: async (scanId: string, userId: string): Promise<number> => {
+      if (!userId || !userId.trim()) return 0;
+      const res = this.db
+        .prepare('DELETE FROM outcome_feedback WHERE scan_id = ? AND user_id = ?')
+        .run(scanId, userId);
+      return Number(res.changes || 0);
+    },
+  };
+
+  private mapOutcomeFeedbackRow(row: any): OutcomeFeedbackRecord {
+    const policyVersion = row.policy_version || null;
+    return {
+      id: row.id,
+      userId: row.user_id,
+      scanId: row.scan_id,
+      evidenceId: row.evidence_id || null,
+      findingId: row.finding_id || null,
+      category: row.category as OutcomeFeedbackCategory,
+      outcomeValue: row.outcome_value as OutcomeFeedbackValue,
+      comment: row.comment ?? null,
+      policyVersion,
+      policySnapshotChecksum: row.policy_snapshot_checksum || null,
+      policyStatus: resolvePolicyStatus(policyVersion),
+      idempotencyKey: row.idempotency_key,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
     };
   }
 
