@@ -14,6 +14,10 @@ import { billingService, ALLOWED_PAID_PLANS } from '../services/billingService';
 import { emailService } from '../services/emailService';
 import { ensureDemoFixtures, getDemoFixture } from '../fixtures/demoMedia';
 import { channelIntelligenceEngine } from '../intelligence/channelIntelligence';
+import {
+  PolicyManifestIntegrityError,
+  verifyPolicyVersionIntegrity,
+} from '../intelligence/policyIntegrity';
 import { analyticsService, ANALYTICS_EVENT_NAMES } from '../services/analyticsService';
 import { isValidAnalyticsEventName } from '../services/analyticsSanitizer';
 import { validateStripeWebhookSecret } from '../../../scripts/validate-env';
@@ -1152,11 +1156,23 @@ async function resolveActivePolicyAttribution(): Promise<{
     };
   }
   const active = await storage.policyVersions.getActivePolicyVersion();
-  const policyVersion = active?.versionId ?? null;
+  if (!active) {
+    return {
+      policyVersion: null,
+      policySnapshotChecksum: null,
+      policyStatus: 'LEGACY_UNVERSIONED',
+    };
+  }
+  const integrity = verifyPolicyVersionIntegrity(active);
+  if (!integrity.integrityVerified) {
+    throw new PolicyManifestIntegrityError(
+      `Active policy version '${active.versionId}' failed integrity verification: ${integrity.integrityReason || integrity.integrityStatus}`
+    );
+  }
   return {
-    policyVersion,
-    policySnapshotChecksum: active?.snapshotChecksum ?? null,
-    policyStatus: resolvePolicyStatus(policyVersion),
+    policyVersion: active.versionId,
+    policySnapshotChecksum: active.snapshotChecksum,
+    policyStatus: resolvePolicyStatus(active.versionId),
   };
 }
 

@@ -70,6 +70,7 @@ import {
   buildBaselinePolicyVersionRecord,
   buildCanonicalBaselinePolicyManifest,
   computePolicySnapshotChecksum,
+  validatePolicyManifestStructure,
   validatePolicyVersionId,
   verifyPolicyVersionIntegrity
 } from '../intelligence/policyRegistry';
@@ -1026,6 +1027,9 @@ export class InMemoryStorageRepository implements IStorageRepository {
       const scan = this.state.scans[id];
       if (!scan) return null;
       Object.assign(scan, updates);
+      if (updates.policyVersion !== undefined && updates.policyStatus === undefined) {
+        scan.policyStatus = resolvePolicyStatus(scan.policyVersion);
+      }
       this.save();
       return scan;
     },
@@ -1578,6 +1582,13 @@ export class InMemoryStorageRepository implements IStorageRepository {
       if (manifest.policyVersion !== versionId || manifest.policySchemaVersion !== schemaVersion) {
         throw new PolicyVersionValidationError(
           `Policy manifest metadata (${manifest.policyVersion}/${manifest.policySchemaVersion}) must match (${versionId}/${schemaVersion}).`
+        );
+      }
+
+      const structureCheck = validatePolicyManifestStructure(manifest);
+      if (!structureCheck.valid) {
+        throw new PolicyVersionValidationError(
+          `Invalid policy manifest structure for '${versionId}': ${structureCheck.reason}`
         );
       }
 

@@ -1,9 +1,9 @@
 import { 
-  EvidenceDomain,
   ConfidenceLevel, 
   UncertaintyReason,
   ChannelContextProfile,
-  ThumbnailMetadata
+  ThumbnailMetadata,
+  PolicyManifest
 } from '../../types';
 
 export interface ContextAnalysisInput {
@@ -31,19 +31,17 @@ export interface ContextInterpretationResult {
 
 export interface SensitiveKeywordFinding {
   word: string;
-  category: 'controversial_issues' | 'sensitive_terms' | 'sensational_claims' | 'exaggerated_guarantee';
+  category: 'controversial_issues' | 'sensitive_terms' | 'sensational_claims' | 'exaggerated_guarantee' | string;
+  baseSeverity?: 'warning' | 'high';
   contextualImpact: 'permissible_in_context' | 'needs_contextual_review' | 'high_scrutiny';
   explanation: string;
   recommendedAction: string;
 }
 
+export type ContextAnalyzerRules = PolicyManifest['rules']['contextAnalyzer'];
+
 export class ContextAnalyzer {
-  private sensitiveLexicon: Array<{
-    term: string;
-    category: SensitiveKeywordFinding['category'];
-    baseSeverity: 'warning' | 'high';
-    contextPermitted: string[]; // contexts where the word is typically educational/documentary
-  }> = [
+  private sensitiveLexicon: ContextAnalyzerRules['sensitiveTerms'] = [
     { term: 'kill', category: 'sensitive_terms', baseSeverity: 'high', contextPermitted: ['documentary', 'news', 'gaming', 'educational'] },
     { term: 'murder', category: 'sensitive_terms', baseSeverity: 'high', contextPermitted: ['documentary', 'news', 'educational'] },
     { term: 'death', category: 'sensitive_terms', baseSeverity: 'warning', contextPermitted: ['documentary', 'news', 'educational'] },
@@ -59,27 +57,43 @@ export class ContextAnalyzer {
   /**
    * Evaluates contextual framing from channel profile, title, and metadata
    */
-  public interpretContext(input: ContextAnalysisInput): ContextInterpretationResult {
+  public interpretContext(
+    input: ContextAnalysisInput,
+    contextRules?: ContextAnalyzerRules
+  ): ContextInterpretationResult {
     const profile = input.channelProfile;
     const title = (input.videoTitle || '').toLowerCase();
     const desc = (input.videoDescription || '').toLowerCase();
     const combinedText = `${title} ${desc}`;
 
-    let primaryContext = profile?.contentType || 'mixed';
+    const allowedContexts = Array.isArray(contextRules?.inferredContexts)
+      ? new Set(contextRules.inferredContexts.map(c => c.trim().toLowerCase()).filter(Boolean))
+      : null;
+    const isContextAllowed = (ctx: string) => !allowedContexts || allowedContexts.has(ctx.toLowerCase());
+    const fallbackContext = isContextAllowed('mixed')
+      ? 'mixed'
+      : (contextRules?.inferredContexts?.[0]?.trim().toLowerCase() || 'mixed');
+
+    let primaryContext = profile?.contentType || fallbackContext;
     let contextConfidence: ConfidenceLevel = profile ? 'HIGH' : 'MEDIUM';
     let uncertaintyReason: UncertaintyReason = 'NONE';
 
     // Heuristic detection from metadata if profile is not provided
     if (!profile) {
-      if (combinedText.includes('tutorial') || combinedText.includes('how to') || combinedText.includes('explained') || combinedText.includes('guide')) {
+      if (isContextAllowed('educational') && (combinedText.includes('tutorial') || combinedText.includes('how to') || combinedText.includes('explained') || combinedText.includes('guide'))) {
         primaryContext = 'educational';
-      } else if (combinedText.includes('documentary') || combinedText.includes('history of') || combinedText.includes('investigation')) {
+      } else if (isContextAllowed('documentary') && (combinedText.includes('documentary') || combinedText.includes('history of') || combinedText.includes('investigation'))) {
         primaryContext = 'documentary';
-      } else if (combinedText.includes('review') || combinedText.includes('reaction') || combinedText.includes('critique') || combinedText.includes('commentary')) {
+      } else if (isContextAllowed('commentary') && (combinedText.includes('review') || combinedText.includes('reaction') || combinedText.includes('critique') || combinedText.includes('commentary'))) {
         primaryContext = 'commentary';
-      } else if (combinedText.includes('gameplay') || combinedText.includes('walkthrough') || combinedText.includes('lets play')) {
+      } else if (isContextAllowed('gaming') && (combinedText.includes('gameplay') || combinedText.includes('walkthrough') || combinedText.includes('lets play'))) {
         primaryContext = 'gaming';
+      } else if (allowedContexts?.has('news') && (combinedText.includes('breaking news') || combinedText.includes('news report') || combinedText.includes('journalism'))) {
+        primaryContext = 'news';
+      } else if (allowedContexts?.has('satire') && (combinedText.includes('satire') || combinedText.includes('parody'))) {
+        primaryContext = 'satire';
       } else {
+        primaryContext = fallbackContext;
         contextConfidence = 'LOW';
         uncertaintyReason = 'AMBIGUOUS_CONTEXT';
       }
@@ -110,22 +124,28 @@ export class ContextAnalyzer {
    */
   public analyzeSensitiveKeywords(
     text: string, 
-    context: ContextInterpretationResult
+    context: ContextInterpretationResult,
+    contextRules?: ContextAnalyzerRules
   ): SensitiveKeywordFinding[] {
     const lower = text.toLowerCase();
     const findings: SensitiveKeywordFinding[] = [];
+    const lexicon = contextRules?.sensitiveTerms ?? this.sensitiveLexicon;
+    const primaryLower = (context.primaryContext || '').toLowerCase();
 
-    for (const item of this.sensitiveLexicon) {
-      if (lower.includes(item.term)) {
+    for (const item of lexicon) {
+      const normalizedTerm = item.term.toLowerCase();
+      if (!normalizedTerm) continue;
+      if (lower.includes(normalizedTerm)) {
         let impact: SensitiveKeywordFinding['contextualImpact'] = 'high_scrutiny';
         let explanation = '';
         let recommendedAction = '';
+        const permittedList = (item.contextPermitted || []).map(c => c.toLowerCase());
 
         if (item.category === 'sensational_claims' || item.category === 'exaggerated_guarantee') {
           impact = 'high_scrutiny';
           explanation = `Term "${item.term}" triggers Deceptive Practices scrutiny if presented as an absolute promise without substantiated factual grounding.`;
           recommendedAction = `Rephrase title or description to emphasize methodology or findings rather than absolute guarantees.`;
-        } else if (item.contextPermitted.includes(context.primaryContext)) {
+        } else if (permittedList.includes(primaryLower)) {
           impact = 'permissible_in_context';
           explanation = `Term "${item.term}" detected, but context appears to be ${context.primaryContext}. Platform guidelines typically permit sensitive terms in educational, historical, or news contexts when not sensationalized.`;
           recommendedAction = `Ensure tone remains objective and that surrounding visual footage does not depict graphic or gratuitous harm.`;
@@ -138,6 +158,7 @@ export class ContextAnalyzer {
         findings.push({
           word: item.term,
           category: item.category,
+          baseSeverity: item.baseSeverity,
           contextualImpact: impact,
           explanation,
           recommendedAction

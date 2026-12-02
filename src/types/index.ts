@@ -649,6 +649,7 @@ export interface ComparisonOptions {
   originalFingerprints?: FingerprintRecord[];
   revisedFingerprints?: FingerprintRecord[];
   skippedDomains?: EvidenceDomain[];
+  policyManifest?: PolicyManifest | null;
   /**
    * Explicit test-only injection for legacy test suites that do not instrument real detector pipelines.
    * Production execution path in JobOrchestrator never provides this option.
@@ -1143,8 +1144,8 @@ export interface PolicyManifest {
     rescanVerification: {
       requireSameMediaIdentityForUnmodifiedResolution: boolean;
       requireRiskSignalDetectorsNoSignalDetected: boolean;
-      unassessedOriginalContributionRatio: null;
-      unassessedTransformationScore: null;
+      unassessedOriginalContributionRatio: number | null;
+      unassessedTransformationScore: number | null;
     };
     contextAnalyzer: {
       sensitiveTerms: Array<{

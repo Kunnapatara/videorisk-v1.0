@@ -104,6 +104,7 @@ import {
   buildCanonicalBaselinePolicyManifest,
   computePolicySnapshotChecksum,
   serializeCanonicalPolicyManifest,
+  validatePolicyManifestStructure,
   validatePolicyVersionId,
   verifyPolicyVersionIntegrity,
 } from '../intelligence/policyRegistry';
@@ -3232,6 +3233,13 @@ export class SqliteStorageRepository implements IStorageRepository {
       if (manifest.policyVersion !== versionId || manifest.policySchemaVersion !== schemaVersion) {
         throw new PolicyVersionValidationError(
           `Policy manifest metadata (${manifest.policyVersion}/${manifest.policySchemaVersion}) must match (${versionId}/${schemaVersion}).`
+        );
+      }
+
+      const structureCheck = validatePolicyManifestStructure(manifest);
+      if (!structureCheck.valid) {
+        throw new PolicyVersionValidationError(
+          `Invalid policy manifest structure for '${versionId}': ${structureCheck.reason}`
         );
       }
 

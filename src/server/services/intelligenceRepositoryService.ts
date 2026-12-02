@@ -14,6 +14,7 @@ import {
   MediaMetadata,
   OutcomeFeedbackRecord,
   PersistedEvidenceRecord,
+  PolicyManifest,
   PolicyStatus,
   PolicyVersionRecord,
   PolicyVersionSummary,
@@ -879,8 +880,9 @@ export function buildDetectionHistoryEventsForScan(params: {
   parentReport?: RiskReport | null;
   parentScan?: ScanJob | null;
   parentFingerprints?: FingerprintRecord[];
+  policyManifest?: PolicyManifest | null;
 }): DetectionHistoryInput[] {
-  const { scan, report, evidence, fingerprints, comparison, parentReport, parentScan, parentFingerprints } = params;
+  const { scan, report, evidence, fingerprints, comparison, parentReport, parentScan, parentFingerprints, policyManifest } = params;
   const detectedAt = scan.completedAt || new Date().toISOString();
   const resolvedPolicyVersion = scan.policyVersion ?? report.policyVersion ?? null;
   const resolvedPolicyChecksum = scan.policySnapshotChecksum ?? report.policySnapshotChecksum ?? null;
@@ -984,6 +986,7 @@ export function buildDetectionHistoryEventsForScan(params: {
           revisedScanRecord: scan,
           originalFingerprints: parentFingerprints,
           revisedFingerprints: parentFingerprints !== undefined ? fingerprints : undefined,
+          policyManifest,
         },
         matchedOrig
       );
@@ -1126,6 +1129,14 @@ export function buildDetectionHistoryEventsForScan(params: {
     }
 
     emitNotVerifiedCoverageEvents();
+    for (const ev of events) {
+      if (ev.policyVersion === undefined) {
+        ev.policyVersion = resolvedPolicyVersion;
+      }
+      if (ev.policySnapshotChecksum === undefined) {
+        ev.policySnapshotChecksum = resolvedPolicyChecksum;
+      }
+    }
     return events;
   }
 

@@ -6,6 +6,11 @@ import { audioProcessor, AudioProcessingError } from './audioProcessor';
 import { videoProcessor, VideoProcessingError, sanitizeOcrDiagnostic } from './videoProcessor';
 import { thumbnailInspector } from './thumbnailInspector';
 import { policyIntelligenceEngine } from '../intelligence/policyIntelligence';
+import {
+  PolicyManifestIntegrityError,
+  validatePolicyManifestStructure,
+  verifyPolicyVersionIntegrity,
+} from '../intelligence/policyIntegrity';
 import { creditService } from '../services/creditService';
 import { analyticsService } from '../services/analyticsService';
 import { isVerifiedOwnerUser } from '../services/ownerAuth';
@@ -19,7 +24,8 @@ import {
 } from '../services/intelligenceRepositoryService';
 import {
   FingerprintRecord,
-  PolicyVersionRecord,
+  PolicyManifest,
+  PolicyStatus,
   ScanJob,
   ScanStage,
   JobStatus,
@@ -245,8 +251,13 @@ export class JobOrchestrator {
 
       console.error(`[JobOrchestrator] Job ${job.id} for scan ${scanId} failed:`, err);
 
+      const isPolicyIntegrityFailure =
+        err instanceof PolicyManifestIntegrityError ||
+        err?.name === 'PolicyManifestIntegrityError';
+
       const isTerminal = 
         err instanceof MediaInspectionError || 
+        isPolicyIntegrityFailure ||
         err.message?.includes('Insufficient credits') ||
         job.attempts >= job.maxAttempts;
 
@@ -284,7 +295,7 @@ export class JobOrchestrator {
         try {
           await this.storageRepo.scans.updateScan(scanId, {
             status: 'FAILED',
-            error: (err instanceof MediaInspectionError || err instanceof VideoProcessingError || err instanceof AudioProcessingError || err instanceof ProxyGenerationError)
+            error: (err instanceof MediaInspectionError || err instanceof VideoProcessingError || err instanceof AudioProcessingError || err instanceof ProxyGenerationError || isPolicyIntegrityFailure)
               ? err.message
               : isOwnerTestingScan
                 ? 'We couldn’t complete this scan. Your video was not published or shared. No credits were deducted. Please try again.'
@@ -293,16 +304,29 @@ export class JobOrchestrator {
 
           if (preUpdateScan && this.storageRepo.detectionHistory) {
             try {
-              const resolvedPolicy = await this.resolveScanPolicyVersion(preUpdateScan);
-              const scanWithPolicy: ScanJob = {
+              let scanWithPolicy: ScanJob = {
                 ...preUpdateScan,
-                policyVersion: preUpdateScan.policyVersion ?? resolvedPolicy?.versionId ?? null,
-                policySnapshotChecksum: preUpdateScan.policySnapshotChecksum ?? resolvedPolicy?.snapshotChecksum ?? null,
-                policyStatus: resolvePolicyStatus(preUpdateScan.policyVersion ?? resolvedPolicy?.versionId ?? null),
+                policyVersion: preUpdateScan.policyVersion ?? null,
+                policySnapshotChecksum: preUpdateScan.policySnapshotChecksum ?? null,
+                policyStatus: resolvePolicyStatus(preUpdateScan.policyVersion ?? null),
               };
+              if (!isPolicyIntegrityFailure) {
+                try {
+                  const resolvedPolicy = await this.resolveAndValidateScanPolicy(preUpdateScan);
+                  scanWithPolicy = {
+                    ...preUpdateScan,
+                    policyVersion: resolvedPolicy.policyVersion,
+                    policySnapshotChecksum: resolvedPolicy.policySnapshotChecksum,
+                    policyStatus: resolvedPolicy.policyStatus,
+                  };
+                } catch {
+                  // Preserve preUpdateScan attribution if policy resolution fails during error reporting
+                }
+              }
               const failedEvent = buildFailedScanDetectionHistoryEvent(
                 scanWithPolicy,
-                err?.message || 'Scan processing failed'
+                err?.message || 'Scan processing failed',
+                isPolicyIntegrityFailure ? 'policyIntegrity' : undefined
               );
               await this.storageRepo.detectionHistory.appendEvents(scanId, [failedEvent], leaseToken);
             } catch (histErr: any) {
@@ -362,15 +386,116 @@ export class JobOrchestrator {
     return new Promise(resolve => setTimeout(resolve, ms));
   }
 
-  private async resolveScanPolicyVersion(scan: ScanJob): Promise<PolicyVersionRecord | null> {
+  private async resolveAndValidateScanPolicy(scan: ScanJob): Promise<{
+    policyVersion: string | null;
+    policySchemaVersion: string | null;
+    policySnapshotChecksum: string | null;
+    policyStatus: PolicyStatus;
+    manifest: PolicyManifest | null;
+  }> {
+    const pinnedVersion = typeof scan.policyVersion === 'string' ? scan.policyVersion.trim() : '';
+
+    if (pinnedVersion) {
+      if (scan.policyStatus === 'LEGACY_UNVERSIONED') {
+        throw new PolicyManifestIntegrityError(
+          `Scan '${scan.id}' has pinned policyVersion '${pinnedVersion}' conflicting with LEGACY_UNVERSIONED status.`
+        );
+      }
+      if (!this.storageRepo.policyVersions) {
+        throw new PolicyManifestIntegrityError(
+          `Scan '${scan.id}' requires policyVersion '${pinnedVersion}', but policyVersions repository is unavailable.`
+        );
+      }
+
+      // Strictly fetch the pinned policy version ONLY — never fall back to active policy version.
+      const pinned = await this.storageRepo.policyVersions.getPolicyVersion(pinnedVersion);
+      if (!pinned) {
+        throw new PolicyManifestIntegrityError(
+          `Pinned policy version '${pinnedVersion}' for scan '${scan.id}' was not found. Refusing silent fallback.`
+        );
+      }
+
+      const integrity = verifyPolicyVersionIntegrity(pinned);
+      if (!integrity.integrityVerified) {
+        throw new PolicyManifestIntegrityError(
+          `Policy manifest integrity check failed for '${pinned.versionId}': ${integrity.integrityReason || integrity.integrityStatus}`
+        );
+      }
+
+      const structure = validatePolicyManifestStructure(pinned.manifest);
+      if (!structure.valid) {
+        throw new PolicyManifestIntegrityError(
+          `Policy manifest structure invalid for '${pinned.versionId}': ${structure.reason}`
+        );
+      }
+
+      if (typeof scan.policySnapshotChecksum === 'string' && scan.policySnapshotChecksum.trim() !== '') {
+        const expectedChecksum = scan.policySnapshotChecksum.trim().toLowerCase();
+        if (expectedChecksum !== pinned.snapshotChecksum.trim().toLowerCase()) {
+          throw new PolicyManifestIntegrityError(
+            `Scan '${scan.id}' policySnapshotChecksum mismatch against pinned policy '${pinned.versionId}'.`
+          );
+        }
+      }
+
+      return {
+        policyVersion: pinned.versionId,
+        policySchemaVersion: pinned.schemaVersion,
+        policySnapshotChecksum: pinned.snapshotChecksum,
+        policyStatus: 'VERSIONED',
+        manifest: pinned.manifest,
+      };
+    }
+
+    // Scan has no pinned policyVersion: fail if contradictory checksum is present.
+    if (typeof scan.policySnapshotChecksum === 'string' && scan.policySnapshotChecksum.trim() !== '') {
+      throw new PolicyManifestIntegrityError(
+        `Scan '${scan.id}' carries a policySnapshotChecksum without a policyVersion.`
+      );
+    }
+
     if (!this.storageRepo.policyVersions) {
-      return null;
+      return {
+        policyVersion: null,
+        policySchemaVersion: null,
+        policySnapshotChecksum: null,
+        policyStatus: 'LEGACY_UNVERSIONED',
+        manifest: null,
+      };
     }
-    if (scan.policyVersion) {
-      const pinned = await this.storageRepo.policyVersions.getPolicyVersion(scan.policyVersion);
-      if (pinned) return pinned;
+
+    const active = await this.storageRepo.policyVersions.getActivePolicyVersion();
+    if (!active) {
+      return {
+        policyVersion: null,
+        policySchemaVersion: null,
+        policySnapshotChecksum: null,
+        policyStatus: 'LEGACY_UNVERSIONED',
+        manifest: null,
+      };
     }
-    return await this.storageRepo.policyVersions.getActivePolicyVersion();
+
+    const integrity = verifyPolicyVersionIntegrity(active);
+    if (!integrity.integrityVerified) {
+      throw new PolicyManifestIntegrityError(
+        `Active policy manifest integrity check failed for '${active.versionId}': ${integrity.integrityReason || integrity.integrityStatus}`
+      );
+    }
+
+    const structure = validatePolicyManifestStructure(active.manifest);
+    if (!structure.valid) {
+      throw new PolicyManifestIntegrityError(
+        `Active policy manifest structure invalid for '${active.versionId}': ${structure.reason}`
+      );
+    }
+
+    return {
+      policyVersion: active.versionId,
+      policySchemaVersion: active.schemaVersion,
+      policySnapshotChecksum: active.snapshotChecksum,
+      policyStatus: 'VERSIONED',
+      manifest: active.manifest,
+    };
   }
 
   private async processJob(
@@ -389,11 +514,11 @@ export class JobOrchestrator {
     const scan = await this.storageRepo.scans.getScan(scanId);
     if (!scan) throw new Error('Scan not found');
 
-    const resolvedPolicy = await this.resolveScanPolicyVersion(scan);
-    const effectivePolicyVersion = scan.policyVersion ?? resolvedPolicy?.versionId ?? null;
-    const effectivePolicyChecksum = scan.policySnapshotChecksum ?? resolvedPolicy?.snapshotChecksum ?? null;
-    const effectivePolicySchemaVersion = resolvedPolicy?.schemaVersion ?? null;
-    const effectivePolicyStatus = resolvePolicyStatus(effectivePolicyVersion);
+    const resolvedPolicy = await this.resolveAndValidateScanPolicy(scan);
+    const effectivePolicyVersion = resolvedPolicy.policyVersion;
+    const effectivePolicyChecksum = resolvedPolicy.policySnapshotChecksum;
+    const effectivePolicySchemaVersion = resolvedPolicy.policySchemaVersion;
+    const effectivePolicyStatus = resolvedPolicy.policyStatus;
     const effectiveScan: ScanJob = {
       ...scan,
       policyVersion: effectivePolicyVersion,
@@ -416,6 +541,7 @@ export class JobOrchestrator {
           ? {
               policyVersion: effectivePolicyVersion,
               policySnapshotChecksum: effectivePolicyChecksum,
+              policyStatus: effectivePolicyStatus,
             }
           : {}),
       }, leaseToken);
@@ -614,6 +740,13 @@ export class JobOrchestrator {
       const channelProfile = await this.storageRepo.channelProfiles.getProfile(scan.userId);
 
       const evidenceStart = Date.now();
+      const policyContext = {
+        policyVersion: effectivePolicyVersion,
+        policySchemaVersion: effectivePolicySchemaVersion,
+        policySnapshotChecksum: effectivePolicyChecksum,
+        policyStatus: effectivePolicyStatus,
+        manifest: resolvedPolicy.manifest,
+      };
       const evidenceInput = {
         scanId,
         metadata,
@@ -628,6 +761,7 @@ export class JobOrchestrator {
         thumbnailInspectionError,
         channelProfile,
         isRescan: scan.isRescan,
+        policyContext,
       };
       const timeline = this.deps.policyIntelligenceEngine.generateEvidenceTimeline(evidenceInput);
       const evidenceMs = Date.now() - evidenceStart;
@@ -653,11 +787,7 @@ export class JobOrchestrator {
       const policyStart = Date.now();
       const report = this.deps.policyIntelligenceEngine.buildReport({
         ...evidenceInput,
-        policyContext: {
-          policyVersion: effectivePolicyVersion,
-          policySchemaVersion: effectivePolicySchemaVersion,
-          policySnapshotChecksum: effectivePolicyChecksum,
-        },
+        policyContext,
         benchmarkTimings: {
           totalProcessingSeconds: parseFloat(((Date.now() - startTime) / 1000).toFixed(2)),
           inspectionMs,
@@ -707,6 +837,7 @@ export class JobOrchestrator {
             revisedScanRecord: { ...effectiveScan, metadata, status: 'COMPLETED' },
             originalFingerprints: parentFingerprints,
             revisedFingerprints: persistedFingerprints,
+            policyManifest: resolvedPolicy.manifest,
           });
           generatedComparison = comparison;
           checkLease();
@@ -725,6 +856,7 @@ export class JobOrchestrator {
           parentReport,
           parentScan,
           parentFingerprints,
+          policyManifest: resolvedPolicy.manifest,
         });
         if (historyEvents.length > 0) {
           checkLease();

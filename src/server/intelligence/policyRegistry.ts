@@ -1,14 +1,29 @@
 import {
-  PolicyIntegrityStatus,
   PolicyManifest,
   PolicyVersionRecord,
 } from '../../types';
-import { computeSha256Hex, stableSerialize } from './fingerprintIntegrity';
 import { PolicyIntelligenceEngine } from './policyIntelligence';
+import {
+  PolicyManifestIntegrityError,
+  computePolicySnapshotChecksum,
+  isValidAspectRatioSpec,
+  serializeCanonicalPolicyManifest,
+  validatePolicyManifestStructure,
+  verifyPolicyVersionIntegrity,
+} from './policyIntegrity';
+
+export {
+  PolicyManifestIntegrityError,
+  computePolicySnapshotChecksum,
+  isValidAspectRatioSpec,
+  serializeCanonicalPolicyManifest,
+  validatePolicyManifestStructure,
+  verifyPolicyVersionIntegrity,
+};
 
 export const BASELINE_POLICY_VERSION_ID = 'policy_v1.0.0';
 export const POLICY_SCHEMA_VERSION = '1.0.0';
-export const BASELINE_POLICY_CREATED_AT = '2026-01-01T00:00:00.000Z';
+export const BASELINE_POLICY_EFFECTIVE_AT = '2026-01-01T00:00:00.000Z';
 
 const POLICY_VERSION_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}$/;
 
@@ -66,9 +81,13 @@ export function buildCanonicalBaselinePolicyManifest(options?: {
       'VideoRisk helps identify potential publishing risks using the evidence available to its analysis. ' +
       'It cannot guarantee YouTube monetization, YPP eligibility, copyright clearance, or any platform decision. ' +
       'Always review the relevant YouTube Studio checks before publishing.',
+    // Structural metadata documenting the 5 domain scorecard slots in RiskReport.domainReports.
     evidenceDomains: ['video_audio', 'title', 'description_tags', 'thumbnail', 'channel_context'],
+    // Runtime-enforced detector identity aliases for re-scan verification.
     detectorMappings,
+    // Runtime-enforced list of detectors requiring NO_SIGNAL_DETECTED (when enabled in rules.rescanVerification).
     riskSignalDetectors: Array.from(PolicyIntelligenceEngine.RISK_SIGNAL_DETECTORS).sort(),
+    // Explanatory metadata describing version separation across pipeline components (not runtime thresholds).
     versionSeparation: {
       policySchemaVersion: schemaVersion,
       pipelineProcessingVersion,
@@ -146,71 +165,25 @@ export function buildCanonicalBaselinePolicyManifest(options?: {
   };
 }
 
-export function serializeCanonicalPolicyManifest(manifest: PolicyManifest): string {
-  return stableSerialize(manifest);
-}
-
-export function computePolicySnapshotChecksum(manifest: PolicyManifest): string {
-  return computeSha256Hex(manifest);
-}
-
-export function verifyPolicyVersionIntegrity(
-  record: Pick<PolicyVersionRecord, 'versionId' | 'schemaVersion' | 'manifest' | 'snapshotChecksum'>
-): {
-  integrityVerified: boolean;
-  integrityStatus: PolicyIntegrityStatus;
-  integrityReason?: string;
-} {
-  const stored = typeof record.snapshotChecksum === 'string' ? record.snapshotChecksum.trim().toLowerCase() : '';
-  if (!/^[a-f0-9]{64}$/.test(stored)) {
-    return {
-      integrityVerified: false,
-      integrityStatus: 'CHECKSUM_MISMATCH',
-      integrityReason: 'Stored policy snapshot checksum is missing or invalid SHA-256 hex.',
-    };
-  }
-  if (!record.manifest || typeof record.manifest !== 'object') {
-    return {
-      integrityVerified: false,
-      integrityStatus: 'CHECKSUM_MISMATCH',
-      integrityReason: 'Stored policy manifest payload is missing or malformed.',
-    };
-  }
-  if (record.manifest.policyVersion !== record.versionId || record.manifest.policySchemaVersion !== record.schemaVersion) {
-    return {
-      integrityVerified: false,
-      integrityStatus: 'CHECKSUM_MISMATCH',
-      integrityReason: 'Policy manifest version metadata does not match persisted version record.',
-    };
-  }
-  const computed = computePolicySnapshotChecksum(record.manifest);
-  if (computed !== stored) {
-    return {
-      integrityVerified: false,
-      integrityStatus: 'CHECKSUM_MISMATCH',
-      integrityReason: 'Policy snapshot checksum mismatch against stored canonical manifest.',
-    };
-  }
-  return {
-    integrityVerified: true,
-    integrityStatus: 'VERIFIED',
-  };
-}
-
-export function buildBaselinePolicyVersionRecord(): PolicyVersionRecord {
+export function buildBaselinePolicyVersionRecord(options?: {
+  createdAt?: string;
+  effectiveAt?: string;
+}): PolicyVersionRecord {
   const manifest = buildCanonicalBaselinePolicyManifest({
     policyVersion: BASELINE_POLICY_VERSION_ID,
     schemaVersion: POLICY_SCHEMA_VERSION,
   });
   const snapshotChecksum = computePolicySnapshotChecksum(manifest);
+  const createdAt = options?.createdAt?.trim() || new Date().toISOString();
+  const effectiveAt = options?.effectiveAt?.trim() || BASELINE_POLICY_EFFECTIVE_AT;
   return {
     versionId: BASELINE_POLICY_VERSION_ID,
     schemaVersion: POLICY_SCHEMA_VERSION,
     manifest,
     snapshotChecksum,
     isActive: true,
-    createdAt: BASELINE_POLICY_CREATED_AT,
-    effectiveAt: BASELINE_POLICY_CREATED_AT,
+    createdAt,
+    effectiveAt,
     notes: 'Baseline VideoRisk policy manifest reflecting implemented local media, metadata, thumbnail, and context rules.',
     integrityVerified: true,
     integrityStatus: 'VERIFIED',

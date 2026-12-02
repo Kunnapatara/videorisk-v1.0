@@ -17,6 +17,7 @@ import {
   ComparisonOptions,
   DetectorReport,
   DetectorExecutionStatus,
+  PolicyManifest,
   PolicyStatus
 } from '../../types';
 import { AudioAnalysisResult } from '../pipeline/audioProcessor';
@@ -28,6 +29,15 @@ import {
   assessIssueResolutionWithFingerprints,
   FingerprintComparisonResult,
 } from './fingerprintMatcher';
+import {
+  CategoryFormulaVariables,
+  evaluateSafeCategoryFormula,
+} from './safeFormulaEvaluator';
+import {
+  PolicyManifestIntegrityError,
+  computePolicySnapshotChecksum,
+  validatePolicyManifestStructure,
+} from './policyIntegrity';
 
 export interface IntelligenceInput {
   scanId: string;
@@ -55,6 +65,8 @@ export interface IntelligenceInput {
     policyVersion?: string | null;
     policySchemaVersion?: string | null;
     policySnapshotChecksum?: string | null;
+    policyStatus?: PolicyStatus;
+    manifest?: PolicyManifest | null;
   } | null;
 }
 
@@ -97,6 +109,226 @@ export class PolicyIntelligenceEngine {
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   }
 
+  private getBaselineDefaultManifest(): PolicyManifest {
+    const detectorMappings: Record<string, string[]> = {};
+    for (const [key, aliases] of Object.entries(PolicyIntelligenceEngine.DETECTOR_NAME_MAPPINGS)) {
+      detectorMappings[key] = [...aliases];
+    }
+    return {
+      policyVersion: 'policy_v1.0.0',
+      policySchemaVersion: '1.0.0',
+      authoritativeDisclaimer: AUTHORITATIVE_DISCLAIMER,
+      evidenceDomains: ['video_audio', 'title', 'description_tags', 'thumbnail', 'channel_context'],
+      detectorMappings,
+      riskSignalDetectors: Array.from(PolicyIntelligenceEngine.RISK_SIGNAL_DETECTORS).sort(),
+      versionSeparation: {
+        policySchemaVersion: '1.0.0',
+        pipelineProcessingVersion: '2a.1.0',
+        evidenceIntegrityHashVersion: 2,
+        detectorVersionsNote:
+          'Detector versions track per-analyzer algorithm versions (DetectorReport.version); ' +
+          'processing version tracks detection history normalization (PIPELINE_DETECTION_PROCESSING_VERSION); ' +
+          'evidence hash version tracks evidence SHA-256 canonical schema (v1/v2); ' +
+          'policy version tracks immutable policy manifest rules.',
+      },
+      rules: {
+        extendedSilenceThresholdSeconds: 6,
+        silentAudioRatioThreshold: 0.9,
+        titleClickbaitTriggers: [
+          'how i built',
+          'proof',
+          'secret',
+          'millionaire',
+          'insane',
+          'cure',
+          'guaranteed',
+        ],
+        commercialKeywords: [
+          'buy now',
+          'discount code',
+          'affiliate',
+          'promo code',
+          'use code',
+        ],
+        commercialDisclosureTerms: [
+          'affiliate link',
+          'commission',
+          'sponsored',
+        ],
+        thumbnailMaxFileSizeBytes: 2 * 1024 * 1024,
+        thumbnailStandardAspect: '16:9',
+        overallRiskCriteria: {
+          highWarningsMinCount: 1,
+          warningsHighRiskMinCount: 3,
+          reusedContentHighRiskMinRatio: 40,
+          coreAnalyzerFailurePreventsLowRisk: true,
+        },
+        categoryScoringFormulas: {
+          yppMonetization:
+            'min(100, 10 + (reusedContentRatio > 25 ? 40 : reusedContentRatio > 0 ? 15 : 0) + (hasSlideshowPattern ? 20 : 0) + (yppSignalsCount * 8))',
+          videoMonetization:
+            'min(100, 10 + (videoAudioHighCount * 35) + (videoAudioWarningCount * 15))',
+          advertiserFriendly:
+            'min(100, 10 + (advertiserHighCount * 40) + (advertiserWarningCount * 20))',
+          copyrightSignals:
+            'min(100, 10 + (reusedContentRatio > 25 ? 30 : reusedContentRatio > 0 ? 15 : 0) + (repeatedSegmentSignalsCount * 10) + (thirdPartyFootageDeclared ? 10 : 0))',
+        },
+        rescanVerification: {
+          requireSameMediaIdentityForUnmodifiedResolution: true,
+          requireRiskSignalDetectorsNoSignalDetected: true,
+          unassessedOriginalContributionRatio: null,
+          unassessedTransformationScore: null,
+        },
+        contextAnalyzer: {
+          sensitiveTerms: [
+            { term: 'kill', category: 'sensitive_terms', baseSeverity: 'high', contextPermitted: ['documentary', 'news', 'gaming', 'educational'] },
+            { term: 'murder', category: 'sensitive_terms', baseSeverity: 'high', contextPermitted: ['documentary', 'news', 'educational'] },
+            { term: 'death', category: 'sensitive_terms', baseSeverity: 'warning', contextPermitted: ['documentary', 'news', 'educational'] },
+            { term: 'war', category: 'controversial_issues', baseSeverity: 'warning', contextPermitted: ['documentary', 'news', 'educational', 'gaming'] },
+            { term: 'attack', category: 'sensitive_terms', baseSeverity: 'warning', contextPermitted: ['news', 'gaming', 'educational'] },
+            { term: 'guaranteed', category: 'exaggerated_guarantee', baseSeverity: 'warning', contextPermitted: [] },
+            { term: '100% cure', category: 'sensational_claims', baseSeverity: 'high', contextPermitted: [] },
+            { term: 'get rich quick', category: 'sensational_claims', baseSeverity: 'high', contextPermitted: [] },
+            { term: 'secret trick', category: 'sensational_claims', baseSeverity: 'warning', contextPermitted: ['satire', 'commentary'] },
+            { term: 'insane money', category: 'sensational_claims', baseSeverity: 'warning', contextPermitted: [] },
+          ],
+          inferredContexts: ['educational', 'documentary', 'commentary', 'gaming', 'satire', 'mixed'],
+        },
+      },
+    };
+  }
+
+  private resolveExecutionPolicy(policyContext?: IntelligenceInput['policyContext']): {
+    manifest: PolicyManifest;
+    isAttributed: boolean;
+    policyVersion: string | null;
+    policySchemaVersion: string | null;
+    policySnapshotChecksum: string | null;
+    policyStatus?: PolicyStatus;
+  } {
+    if (!policyContext) {
+      return {
+        manifest: this.getBaselineDefaultManifest(),
+        isAttributed: false,
+        policyVersion: null,
+        policySchemaVersion: null,
+        policySnapshotChecksum: null,
+      };
+    }
+
+    const rawVersion = typeof policyContext.policyVersion === 'string'
+      ? policyContext.policyVersion.trim()
+      : '';
+
+    if (!rawVersion) {
+      if (policyContext.policyStatus === 'VERSIONED') {
+        throw new PolicyManifestIntegrityError(
+          'Invalid policy context: VERSIONED status specified without a policyVersion.'
+        );
+      }
+      if (typeof policyContext.policySnapshotChecksum === 'string' && policyContext.policySnapshotChecksum.trim() !== '') {
+        throw new PolicyManifestIntegrityError(
+          'Invalid policy context: LEGACY_UNVERSIONED scan cannot carry a policySnapshotChecksum.'
+        );
+      }
+      if (policyContext.manifest !== undefined && policyContext.manifest !== null) {
+        throw new PolicyManifestIntegrityError(
+          'Invalid policy context: LEGACY_UNVERSIONED scan cannot carry a policy manifest without policyVersion.'
+        );
+      }
+      return {
+        manifest: this.getBaselineDefaultManifest(),
+        isAttributed: true,
+        policyVersion: null,
+        policySchemaVersion: null,
+        policySnapshotChecksum: null,
+        policyStatus: 'LEGACY_UNVERSIONED',
+      };
+    }
+
+    if (policyContext.policyStatus === 'LEGACY_UNVERSIONED') {
+      throw new PolicyManifestIntegrityError(
+        `Invalid policy context: policyVersion '${rawVersion}' conflicts with LEGACY_UNVERSIONED status.`
+      );
+    }
+
+    const manifest = policyContext.manifest;
+    if (!manifest) {
+      throw new PolicyManifestIntegrityError(
+        `Missing immutable policy manifest for versioned policy '${rawVersion}'. Refusing silent default fallback.`
+      );
+    }
+
+    const structureCheck = validatePolicyManifestStructure(manifest);
+    if (!structureCheck.valid) {
+      throw new PolicyManifestIntegrityError(
+        `Invalid policy manifest structure for '${rawVersion}': ${structureCheck.reason}`
+      );
+    }
+
+    if (manifest.policyVersion !== rawVersion) {
+      throw new PolicyManifestIntegrityError(
+        `Policy manifest version mismatch: expected '${rawVersion}', found '${manifest.policyVersion}'.`
+      );
+    }
+
+    if (
+      typeof policyContext.policySchemaVersion === 'string' &&
+      policyContext.policySchemaVersion.trim() !== '' &&
+      manifest.policySchemaVersion !== policyContext.policySchemaVersion.trim()
+    ) {
+      throw new PolicyManifestIntegrityError(
+        `Policy manifest schemaVersion mismatch: expected '${policyContext.policySchemaVersion}', found '${manifest.policySchemaVersion}'.`
+      );
+    }
+
+    const computedChecksum = computePolicySnapshotChecksum(manifest);
+    if (policyContext.policySnapshotChecksum !== undefined && policyContext.policySnapshotChecksum !== null) {
+      const suppliedChecksum = typeof policyContext.policySnapshotChecksum === 'string'
+        ? policyContext.policySnapshotChecksum.trim().toLowerCase()
+        : '';
+      if (!/^[a-f0-9]{64}$/.test(suppliedChecksum) || suppliedChecksum !== computedChecksum) {
+        throw new PolicyManifestIntegrityError(
+          `Policy manifest SHA-256 checksum mismatch for '${rawVersion}'.`
+        );
+      }
+    }
+
+    return {
+      manifest,
+      isAttributed: true,
+      policyVersion: rawVersion,
+      policySchemaVersion: manifest.policySchemaVersion,
+      policySnapshotChecksum: computedChecksum,
+      policyStatus: 'VERSIONED',
+    };
+  }
+
+  private isThumbnailMatchingStandardAspect(
+    thumbnailMetadata: ThumbnailMetadata,
+    standardAspect: string
+  ): boolean {
+    const clean = (standardAspect || '16:9').trim();
+    if (clean === '16:9') {
+      return Boolean(thumbnailMetadata.isStandardAspect);
+    }
+    const match = /^(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)$/.exec(clean);
+    if (!match) {
+      return Boolean(thumbnailMetadata.isStandardAspect);
+    }
+    const targetRatio = Number(match[1]) / Number(match[2]);
+    if (thumbnailMetadata.width > 0 && thumbnailMetadata.height > 0) {
+      const actualRatio = thumbnailMetadata.width / thumbnailMetadata.height;
+      return Math.abs(actualRatio - targetRatio) < 0.08;
+    }
+    const metaAspectMatch = /^(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)$/.exec(thumbnailMetadata.aspectRatio || '');
+    if (metaAspectMatch && Number(metaAspectMatch[2]) > 0) {
+      const metaRatio = Number(metaAspectMatch[1]) / Number(metaAspectMatch[2]);
+      return Math.abs(metaRatio - targetRatio) < 0.08;
+    }
+    return (thumbnailMetadata.aspectRatio || '').trim() === clean;
+  }
+
   /**
    * Generates timestamped, domain-specific evidence items strictly from measured signals
    */
@@ -112,6 +344,9 @@ export class PolicyIntelligenceEngine {
       thumbnailMetadata, 
       channelProfile 
     } = input;
+
+    const resolvedPolicy = this.resolveExecutionPolicy(input.policyContext);
+    const manifestRules = resolvedPolicy.manifest.rules;
     
     const dur = metadata.durationSeconds;
     const timeline: EvidenceItem[] = [];
@@ -128,7 +363,7 @@ export class PolicyIntelligenceEngine {
       hasVoiceover: audioResult.hasVoiceover,
       voiceoverRatio: audioResult.voiceoverRatio,
       durationSeconds: dur
-    });
+    }, manifestRules.contextAnalyzer);
 
     const addItem = (opts: {
       domain: EvidenceDomain;
@@ -183,7 +418,7 @@ export class PolicyIntelligenceEngine {
     // ==========================================
 
     // Audio Track & Acoustic Energy Analysis
-    if (metadata.hasAudio && audioResult.silenceRatio < 0.9) {
+    if (metadata.hasAudio && audioResult.silenceRatio < manifestRules.silentAudioRatioThreshold) {
       const activePct = Math.round((1 - audioResult.silenceRatio) * 100);
       const isVoiceDeclaredInProfile = channelProfile?.originalVoiceNarration === 'always' || channelProfile?.originalVoiceNarration === 'mostly';
 
@@ -250,8 +485,11 @@ export class PolicyIntelligenceEngine {
       });
     }
 
-    // Extended Silence Gaps (> 6 seconds)
-    const silenceSegments = audioResult.segments.filter(s => s.type === 'silence' && (s.end - s.start) >= 6);
+    // Extended Silence Gaps (>= manifestRules.extendedSilenceThresholdSeconds)
+    const extendedSilenceThreshold = manifestRules.extendedSilenceThresholdSeconds;
+    const silenceSegments = audioResult.segments.filter(
+      s => s.type === 'silence' && (s.end - s.start) >= extendedSilenceThreshold
+    );
     for (const sil of silenceSegments.slice(0, 2)) {
       addItem({
         domain: 'video_audio',
@@ -436,7 +674,11 @@ export class PolicyIntelligenceEngine {
     // DOMAIN 2: TITLE ANALYSIS
     // ==========================================
     if (videoTitle && videoTitle.trim().length > 0) {
-      const titleFindings = contextAnalyzer.analyzeSensitiveKeywords(videoTitle, contextResult);
+      const titleFindings = contextAnalyzer.analyzeSensitiveKeywords(
+        videoTitle,
+        contextResult,
+        manifestRules.contextAnalyzer
+      );
       for (const tf of titleFindings) {
         addItem({
           domain: 'title',
@@ -460,9 +702,11 @@ export class PolicyIntelligenceEngine {
       }
 
       // Title vs Video Content Coherence
-      const clickbaitTriggers = ['how i built', 'proof', 'secret', 'millionaire', 'insane', 'cure', 'guaranteed'];
+      const clickbaitTriggers = manifestRules.titleClickbaitTriggers
+        .map(t => t.toLowerCase())
+        .filter(t => t.length > 0);
       const hasTrigger = clickbaitTriggers.some(t => videoTitle.toLowerCase().includes(t));
-      if (hasTrigger && (!metadata.hasAudio || audioResult.silenceRatio >= 0.9)) {
+      if (hasTrigger && (!metadata.hasAudio || audioResult.silenceRatio >= manifestRules.silentAudioRatioThreshold)) {
         addItem({
           domain: 'title',
           start: 0,
@@ -488,7 +732,11 @@ export class PolicyIntelligenceEngine {
     // DOMAIN 3: DESCRIPTION & TAGS ANALYSIS
     // ==========================================
     if (videoDescription && videoDescription.trim().length > 0) {
-      const descFindings = contextAnalyzer.analyzeSensitiveKeywords(videoDescription, contextResult);
+      const descFindings = contextAnalyzer.analyzeSensitiveKeywords(
+        videoDescription,
+        contextResult,
+        manifestRules.contextAnalyzer
+      );
       for (const df of descFindings) {
         if (df.contextualImpact === 'high_scrutiny') {
           addItem({
@@ -511,9 +759,15 @@ export class PolicyIntelligenceEngine {
       }
 
       // Check for missing affiliate/sponsored disclosure if commercial terms appear
-      const commercialKeywords = ['buy now', 'discount code', 'affiliate', 'promo code', 'use code'];
-      const hasCommercial = commercialKeywords.some(w => videoDescription.toLowerCase().includes(w));
-      const hasDisclosure = videoDescription.toLowerCase().includes('affiliate link') || videoDescription.toLowerCase().includes('commission') || videoDescription.toLowerCase().includes('sponsored');
+      const descLower = videoDescription.toLowerCase();
+      const commercialKeywords = manifestRules.commercialKeywords
+        .map(w => w.toLowerCase())
+        .filter(w => w.length > 0);
+      const commercialDisclosureTerms = manifestRules.commercialDisclosureTerms
+        .map(d => d.toLowerCase())
+        .filter(d => d.length > 0);
+      const hasCommercial = commercialKeywords.some(w => descLower.includes(w));
+      const hasDisclosure = commercialDisclosureTerms.some(d => descLower.includes(d));
       
       if (hasCommercial && !hasDisclosure) {
         addItem({
@@ -542,7 +796,9 @@ export class PolicyIntelligenceEngine {
     const isThumbProvided = Boolean(thumbnailMetadata || input.thumbnailProvided || input.thumbnailInspectionError);
 
     if (thumbnailMetadata) {
-      if (!thumbnailMetadata.isStandardAspect) {
+      const expectedAspect = manifestRules.thumbnailStandardAspect || '16:9';
+      if (!this.isThumbnailMatchingStandardAspect(thumbnailMetadata, expectedAspect)) {
+        const isDefault16x9 = expectedAspect.trim() === '16:9';
         addItem({
           domain: 'thumbnail',
           start: 0,
@@ -556,12 +812,19 @@ export class PolicyIntelligenceEngine {
           provenance: 'ffprobe:image_stream_dimensions',
           source: 'thumbnail_inspector',
           label: `🟡 Non-Standard Thumbnail Aspect Ratio (${thumbnailMetadata.aspectRatio})`,
-          details: `Image dimensions are ${thumbnailMetadata.width}x${thumbnailMetadata.height}. YouTube displays thumbnails at 16:9 (1280x720). Non-standard images will be letterboxed or cropped.`,
-          recommendedAction: 'Resize or crop thumbnail to 1280x720 (16:9 standard).'
+          details: isDefault16x9
+            ? `Image dimensions are ${thumbnailMetadata.width}x${thumbnailMetadata.height}. YouTube displays thumbnails at 16:9 (1280x720). Non-standard images will be letterboxed or cropped.`
+            : `Image dimensions are ${thumbnailMetadata.width}x${thumbnailMetadata.height} (${thumbnailMetadata.aspectRatio}). Active policy requires ${expectedAspect} thumbnail framing.`,
+          recommendedAction: isDefault16x9
+            ? 'Resize or crop thumbnail to 1280x720 (16:9 standard).'
+            : `Resize or crop thumbnail to match the configured ${expectedAspect} aspect ratio.`
         });
       }
 
-      if (thumbnailMetadata.originalSize > 2 * 1024 * 1024) {
+      const maxThumbBytes = manifestRules.thumbnailMaxFileSizeBytes;
+      if (thumbnailMetadata.originalSize > maxThumbBytes) {
+        const maxMbNum = maxThumbBytes / (1024 * 1024);
+        const maxMbLabel = Number.isInteger(maxMbNum) ? `${maxMbNum}` : maxMbNum.toFixed(2);
         addItem({
           domain: 'thumbnail',
           start: 0,
@@ -575,8 +838,8 @@ export class PolicyIntelligenceEngine {
           provenance: 'fs:stat_file_size',
           source: 'thumbnail_inspector',
           label: `🟡 Thumbnail Size Exceeds Limit (${(thumbnailMetadata.originalSize / (1024 * 1024)).toFixed(2)} MB)`,
-          details: 'Image exceeds the YouTube Studio upload limit of 2 MB.',
-          recommendedAction: 'Compress or re-export thumbnail under 2 MB.'
+          details: `Image exceeds the policy upload limit of ${maxMbLabel} MB (${maxThumbBytes} bytes).`,
+          recommendedAction: `Compress or re-export thumbnail under ${maxMbLabel} MB.`
         });
       }
 
@@ -851,6 +1114,10 @@ export class PolicyIntelligenceEngine {
       thumbnailMetadata, 
       channelProfile 
     } = input;
+
+    const resolvedPolicy = this.resolveExecutionPolicy(input.policyContext);
+    const manifest = resolvedPolicy.manifest;
+    const manifestRules = manifest.rules;
     
     const dur = metadata.durationSeconds;
     const incompleteCoreAnalyzers = this.getIncompleteCoreAnalyzers(input);
@@ -909,11 +1176,15 @@ export class PolicyIntelligenceEngine {
     const warnings = finalTimeline.filter(t => t.severity === 'warning');
 
     // Evidence integrity: Do not derive original contribution from acoustic energy, silence ratio, or self-reported profiles.
-    // When reliable speech/commentary transcript measurement is unavailable, represent as unassessed/insufficient evidence.
-    const originalContributionRatio: number | null = null;
-    const transformationScore: number | null = null;
-    const originalContributionStatus: EvidenceItem['evidenceStatus'] = 'INSUFFICIENT_EVIDENCE';
-    const transformationStatus: EvidenceItem['evidenceStatus'] = 'NOT_ASSESSED';
+    // When reliable speech/commentary transcript measurement is unavailable, apply manifest-configured unassessed defaults (null in baseline).
+    const unassessedOrigRatio = manifestRules.rescanVerification.unassessedOriginalContributionRatio;
+    const unassessedTransScore = manifestRules.rescanVerification.unassessedTransformationScore;
+    const originalContributionRatio: number | null = unassessedOrigRatio !== null ? unassessedOrigRatio : null;
+    const transformationScore: number | null = unassessedTransScore !== null ? unassessedTransScore : null;
+    const originalContributionStatus: EvidenceItem['evidenceStatus'] =
+      originalContributionRatio !== null ? 'OBSERVED' : 'INSUFFICIENT_EVIDENCE';
+    const transformationStatus: EvidenceItem['evidenceStatus'] =
+      transformationScore !== null ? 'OBSERVED' : 'NOT_ASSESSED';
     
     let reusedContentRatio = 0;
     const reusedItems = finalTimeline.filter(t => t.category === 'reused_content' && t.type !== 'core_analyzer_unavailable' && t.severity !== 'info');
@@ -922,16 +1193,27 @@ export class PolicyIntelligenceEngine {
       reusedContentRatio = Math.min(100, Math.round((reusedSeconds / Math.max(0.001, dur)) * 100));
     }
 
-    // Determine overall risk
+    // Determine overall risk using manifest overallRiskCriteria
+    const criteria = manifestRules.overallRiskCriteria;
+    const nonCoreWarnings = warnings.filter(t => t.type !== 'core_analyzer_unavailable');
+    const effectiveWarningsCount = criteria.coreAnalyzerFailurePreventsLowRisk
+      ? warnings.length
+      : nonCoreWarnings.length;
+    const coreFailuresPreventLowRisk = criteria.coreAnalyzerFailurePreventsLowRisk && hasCoreFailures;
+
     let overallRisk: RiskLevel = 'LOW_RISK';
     let riskSummary = '';
 
-    if (highWarnings.length > 0 || warnings.length >= 3 || reusedContentRatio > 40) {
+    if (
+      highWarnings.length >= criteria.highWarningsMinCount ||
+      effectiveWarningsCount >= criteria.warningsHighRiskMinCount ||
+      reusedContentRatio > criteria.reusedContentHighRiskMinRatio
+    ) {
       overallRisk = 'HIGH_RISK';
       riskSummary = hasCoreFailures
         ? `Potential publishing risks detected. In addition, required automated analysis was incomplete (${incompleteCoreAnalyzers.join(', ')}). Review required prior to publishing.`
         : 'Potential publishing risks detected. Specific findings require review prior to publishing.';
-    } else if (warnings.length > 0 || hasCoreFailures) {
+    } else if (effectiveWarningsCount > 0 || coreFailuresPreventLowRisk) {
       overallRisk = 'NEEDS_REVIEW';
       riskSummary = hasCoreFailures
         ? `Automated analysis incomplete: required core media analyzer(s) (${incompleteCoreAnalyzers.join(', ')}) were unavailable or failed to execute. Human review required prior to publishing.`
@@ -1193,12 +1475,12 @@ export class PolicyIntelligenceEngine {
       {
         policyName: 'Original Creator Contribution & Value Add',
         category: 'original_contribution',
-        impact: (!metadata.hasAudio || input.audioResult.silenceRatio > 0.9) 
+        impact: (!metadata.hasAudio || input.audioResult.silenceRatio > manifestRules.silentAudioRatioThreshold) 
           ? 'Moderate Concern' 
           : 'Insufficient Evidence',
         signalsCount: finalTimeline.filter(t => t.category === 'original_contribution' && t.severity !== 'info').length,
         description: 'Evaluates creator commentary and educational value. Acoustic sound alone does not verify speech presence or original contribution.',
-        evidenceStatus: (!metadata.hasAudio || input.audioResult.silenceRatio > 0.9) ? 'OBSERVED' : 'INSUFFICIENT_EVIDENCE'
+        evidenceStatus: (!metadata.hasAudio || input.audioResult.silenceRatio > manifestRules.silentAudioRatioThreshold) ? 'OBSERVED' : 'INSUFFICIENT_EVIDENCE'
       },
       {
         policyName: 'Inauthentic & Mass-Produced Content Policy',
@@ -1230,18 +1512,30 @@ export class PolicyIntelligenceEngine {
       }
     ];
 
-    // Evidence-based category risk scoring directly from traceable findings
+    // Evidence-based category risk scoring evaluated safely from manifest formulas (zero eval)
     const yppSignals = finalTimeline.filter(t => (t.category === 'reused_content' || t.category === 'inauthentic_pattern' || t.category === 'original_contribution') && t.severity !== 'info');
-    const yppScore = Math.min(100, 10 + (reusedContentRatio > 25 ? 40 : (reusedContentRatio > 0 ? 15 : 0)) + (input.videoResult.hasSlideshowPattern ? 20 : 0) + (yppSignals.length * 8));
-
     const monSignals = finalTimeline.filter(t => t.domain === 'video_audio' && t.severity !== 'info');
-    const videoMonetizationScore = Math.min(100, 10 + (monSignals.filter(s => s.severity === 'high').length * 35) + (monSignals.filter(s => s.severity === 'warning').length * 15));
-
     const advSignals = finalTimeline.filter(t => t.category === 'advertiser_friendly' && t.severity !== 'info');
-    const advertiserScore = Math.min(100, 10 + (advSignals.filter(s => s.severity === 'high').length * 40) + (advSignals.filter(s => s.severity === 'warning').length * 20));
-
     const copyrightSignals = finalTimeline.filter(t => t.type === 'repeated_visual_footage' || t.type === 'repeated_audio_segment');
-    const copyrightScore = Math.min(100, 10 + (reusedContentRatio > 25 ? 30 : (reusedContentRatio > 0 ? 15 : 0)) + (copyrightSignals.length * 10) + (input.channelProfile?.thirdPartyFootageUsage && input.channelProfile.thirdPartyFootageUsage !== 'none' ? 10 : 0));
+
+    const formulaVars: CategoryFormulaVariables = {
+      reusedContentRatio,
+      hasSlideshowPattern: Boolean(input.videoResult.hasSlideshowPattern),
+      yppSignalsCount: yppSignals.length,
+      videoAudioHighCount: monSignals.filter(s => s.severity === 'high').length,
+      videoAudioWarningCount: monSignals.filter(s => s.severity === 'warning').length,
+      advertiserHighCount: advSignals.filter(s => s.severity === 'high').length,
+      advertiserWarningCount: advSignals.filter(s => s.severity === 'warning').length,
+      repeatedSegmentSignalsCount: copyrightSignals.length,
+      thirdPartyFootageDeclared: Boolean(
+        input.channelProfile?.thirdPartyFootageUsage && input.channelProfile.thirdPartyFootageUsage !== 'none'
+      ),
+    };
+
+    const yppScore = evaluateSafeCategoryFormula(manifestRules.categoryScoringFormulas.yppMonetization, formulaVars);
+    const videoMonetizationScore = evaluateSafeCategoryFormula(manifestRules.categoryScoringFormulas.videoMonetization, formulaVars);
+    const advertiserScore = evaluateSafeCategoryFormula(manifestRules.categoryScoringFormulas.advertiserFriendly, formulaVars);
+    const copyrightScore = evaluateSafeCategoryFormula(manifestRules.categoryScoringFormulas.copyrightSignals, formulaVars);
 
     const rawDetectors = {
       ...(input.videoResult.detectors || {}),
@@ -1266,7 +1560,7 @@ export class PolicyIntelligenceEngine {
       scanId,
       overallRisk,
       riskSummary,
-      disclaimer: AUTHORITATIVE_DISCLAIMER,
+      disclaimer: manifest.authoritativeDisclaimer || AUTHORITATIVE_DISCLAIMER,
       domainReports,
       riskCategories: {
         yppMonetization: {
@@ -1311,7 +1605,9 @@ export class PolicyIntelligenceEngine {
       transformationScore,
       transformationStatus,
       metadataScore: topIssues.some(t => t.domain === 'title' || t.domain === 'description_tags') ? 65 : 95,
-      thumbnailScore: thumbnailMetadata ? (thumbnailMetadata.isStandardAspect ? 90 : 60) : undefined,
+      thumbnailScore: thumbnailMetadata
+        ? (this.isThumbnailMatchingStandardAspect(thumbnailMetadata, manifestRules.thumbnailStandardAspect) ? 90 : 60)
+        : undefined,
       channelProfileSnapshot: channelProfile || undefined,
       detectors: allDetectors,
       benchmarkMetrics: {
@@ -1324,12 +1620,12 @@ export class PolicyIntelligenceEngine {
         framesSampled: input.videoResult.framesSampled,
         scenesDetected: input.videoResult.scenesCount,
       },
-      ...(input.policyContext
+      ...(resolvedPolicy.isAttributed
         ? {
-            policyVersion: input.policyContext.policyVersion ?? null,
-            policySchemaVersion: input.policyContext.policySchemaVersion ?? null,
-            policySnapshotChecksum: input.policyContext.policySnapshotChecksum ?? null,
-            policyStatus: (input.policyContext.policyVersion ? 'VERSIONED' : 'LEGACY_UNVERSIONED') as PolicyStatus,
+            policyVersion: resolvedPolicy.policyVersion,
+            policySchemaVersion: resolvedPolicy.policySchemaVersion,
+            policySnapshotChecksum: resolvedPolicy.policySnapshotChecksum,
+            policyStatus: resolvedPolicy.policyStatus!,
           }
         : {})
     };
@@ -1640,6 +1936,23 @@ export interface ComparisonOptions {
     origIssue?: TopIssue,
     precomputedFpResult?: FingerprintComparisonResult
   ): { verifiable: boolean; reason?: string; detectorVersionMatch?: boolean } {
+    let rescanManifest = this.getBaselineDefaultManifest();
+    if (options?.policyManifest !== undefined && options?.policyManifest !== null) {
+      const structCheck = validatePolicyManifestStructure(options.policyManifest);
+      if (!structCheck.valid) {
+        throw new PolicyManifestIntegrityError(
+          `Invalid policyManifest for re-scan verification: ${structCheck.reason}`
+        );
+      }
+      rescanManifest = options.policyManifest;
+    }
+    const requireSameMediaIdentity =
+      rescanManifest.rules.rescanVerification.requireSameMediaIdentityForUnmodifiedResolution;
+    const requireRiskNoSignal =
+      rescanManifest.rules.rescanVerification.requireRiskSignalDetectorsNoSignalDetected;
+    const detectorMappings = rescanManifest.detectorMappings;
+    const riskSignalDetectors = new Set(rescanManifest.riskSignalDetectors);
+
     // 1. Revised scan failure / incomplete check
     if (options?.isRevisedFailed) {
       return { verifiable: false, reason: 'revised scan job failed', detectorVersionMatch: false };
@@ -1715,12 +2028,14 @@ export interface ComparisonOptions {
           }
         }
 
-        // Identical media file check: byte-for-byte identical files cannot resolve media-level defects
-        const origSha = options?.originalScanRecord?.metadata?.sha256;
-        const revSha = revMeta.sha256;
-        const isValidHex64 = (h?: string): boolean => typeof h === 'string' && /^[a-fA-F0-9]{64}$/.test(h.trim());
-        if (isValidHex64(origSha) && isValidHex64(revSha) && origSha!.trim().toLowerCase() === revSha!.trim().toLowerCase()) {
-          return { verifiable: false, reason: 'revised media is byte-for-byte identical to baseline (matching SHA-256); media-level findings cannot be resolved without media modifications', detectorVersionMatch: false };
+        // Identical media file check: byte-for-byte identical files cannot resolve media-level defects when required by manifest
+        if (requireSameMediaIdentity) {
+          const origSha = options?.originalScanRecord?.metadata?.sha256;
+          const revSha = revMeta.sha256;
+          const isValidHex64 = (h?: string): boolean => typeof h === 'string' && /^[a-fA-F0-9]{64}$/.test(h.trim());
+          if (isValidHex64(origSha) && isValidHex64(revSha) && origSha!.trim().toLowerCase() === revSha!.trim().toLowerCase()) {
+            return { verifiable: false, reason: 'revised media is byte-for-byte identical to baseline (matching SHA-256); media-level findings cannot be resolved without media modifications', detectorVersionMatch: false };
+          }
         }
       }
     }
@@ -1786,7 +2101,7 @@ export interface ComparisonOptions {
 
       if (!isLegacyTestFixture) {
         const revDetectors = revisedReport.detectors;
-        const allowedNames = PolicyIntelligenceEngine.DETECTOR_NAME_MAPPINGS[responsibleKey] || [responsibleKey];
+        const allowedNames = detectorMappings[responsibleKey] || [responsibleKey];
 
         if (!revDetectors || typeof revDetectors !== 'object' || Object.keys(revDetectors).length === 0) {
           return { verifiable: false, reason: `responsible detector (${responsibleKey}) execution record is missing from revised scan`, detectorVersionMatch: false };
@@ -1885,15 +2200,15 @@ export interface ComparisonOptions {
         }
 
         // 5. For Risk Signal Detectors: 'DETECTED' means active risk signal was found!
-        // A risk detector reporting DETECTED cannot verify that the risk is resolved.
-        if (PolicyIntelligenceEngine.RISK_SIGNAL_DETECTORS.has(responsibleKey) && rawStatus === 'DETECTED') {
+        // A risk detector reporting DETECTED cannot verify that the risk is resolved (when enforced by manifest).
+        if (requireRiskNoSignal && riskSignalDetectors.has(responsibleKey) && rawStatus === 'DETECTED') {
           return { verifiable: false, reason: `responsible detector (${responsibleKey}) detected active risk signals (DETECTED) in revised scan; resolution cannot be verified`, detectorVersionMatch: true };
         }
 
         // 6. Strict Allowlist of successful verification statuses
-        // Risk signal detectors must explicitly confirm clean absence of risk signals: ['NO_SIGNAL_DETECTED'].
+        // Risk signal detectors must explicitly confirm clean absence of risk signals: ['NO_SIGNAL_DETECTED'] (when enforced by manifest).
         // Non-risk signal / measurement detectors confirm successful measurement execution: ['DETECTED', 'NO_SIGNAL_DETECTED'].
-        const allowedStatuses = PolicyIntelligenceEngine.RISK_SIGNAL_DETECTORS.has(responsibleKey)
+        const allowedStatuses = (requireRiskNoSignal && riskSignalDetectors.has(responsibleKey))
           ? ['NO_SIGNAL_DETECTED']
           : ['DETECTED', 'NO_SIGNAL_DETECTED'];
 
@@ -1905,7 +2220,8 @@ export interface ComparisonOptions {
           };
         }
 
-        if (domain === 'video_audio' && fpResult.fingerprintsAvailable) {
+        const shouldEnforceFpResolution = requireSameMediaIdentity || fpResult.status !== 'BYTE_IDENTICAL';
+        if (domain === 'video_audio' && fpResult.fingerprintsAvailable && shouldEnforceFpResolution) {
           if (!fpAssessment) {
             const { start: findingStart, end: findingEnd } = this.getFindingTimeSpan(origIssue);
             fpAssessment = assessIssueResolutionWithFingerprints({
@@ -1941,6 +2257,15 @@ export interface ComparisonOptions {
     revisedReport: RiskReport,
     options?: ComparisonOptions
   ): ReScanComparison {
+    if (options?.policyManifest !== undefined && options?.policyManifest !== null) {
+      const structCheck = validatePolicyManifestStructure(options.policyManifest);
+      if (!structCheck.valid) {
+        throw new PolicyManifestIntegrityError(
+          `Invalid policyManifest for re-scan comparison: ${structCheck.reason}`
+        );
+      }
+    }
+
     const originalSignals = (originalReport.topIssues || []).length;
     const revisedSignals = (revisedReport.topIssues || []).length;
     const signalsDelta = revisedSignals - originalSignals;

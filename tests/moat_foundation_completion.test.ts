@@ -185,13 +185,21 @@ export async function runMoatFoundationCompletionTests() {
 
   try {
     const {
+      BASELINE_POLICY_EFFECTIVE_AT,
       BASELINE_POLICY_VERSION_ID,
       POLICY_SCHEMA_VERSION,
+      PolicyManifestIntegrityError,
       PolicyVersionImmutabilityError,
+      PolicyVersionValidationError,
       buildCanonicalBaselinePolicyManifest,
       computePolicySnapshotChecksum,
       verifyPolicyVersionIntegrity,
     } = await import('../src/server/intelligence/policyRegistry');
+    const {
+      UnsafePolicyFormulaError,
+      evaluateSafeCategoryFormula,
+      validateSafeCategoryFormula,
+    } = await import('../src/server/intelligence/safeFormulaEvaluator');
     const { PolicyIntelligenceEngine } = await import('../src/server/intelligence/policyIntelligence');
     const { SqliteStorageRepository } = await import('../src/server/storage/sqliteStorage');
     const { InMemoryStorageRepository, storage: activeStorage } = await import('../src/server/storage');
@@ -1150,6 +1158,827 @@ export async function runMoatFoundationCompletionTests() {
     assert(legacyFb.created && legacyFb.feedback.policyVersion === null && legacyFb.feedback.policyStatus === 'LEGACY_UNVERSIONED', 'Outcome feedback on legacy scan records LEGACY_UNVERSIONED');
 
     await upgradedRepo.close();
+
+    // -------------------------------------------------------------------------
+    // 6. Runtime Policy Manifest Enforcement (Every Manifest Rule + Safe Formulas)
+    // -------------------------------------------------------------------------
+    console.log('\n[6. Runtime Policy Manifest Enforcement Across All Rules]');
+    const runtimeEngine = new PolicyIntelligenceEngine();
+    const baseManifest = buildCanonicalBaselinePolicyManifest({
+      policyVersion: 'policy_v1.0.0',
+      schemaVersion: '1.0.0',
+    });
+    const baseChecksum = computePolicySnapshotChecksum(baseManifest);
+
+    const makeMediaInput = (overrides?: Partial<any>) => ({
+      scanId: 'scan_manifest_runtime_1',
+      metadata: {
+        durationSeconds: 30,
+        width: 1280,
+        height: 720,
+        resolutionLabel: '720p',
+        hasAudio: true,
+        videoCodec: 'h264',
+        audioCodec: 'aac',
+        fps: 30,
+        bitrateKbps: 1500,
+        originalSize: 204800,
+        sha256: 'e'.repeat(64),
+        isProxyUsed: false,
+        ...(overrides?.metadata || {}),
+      },
+      scanMode: 'standard' as const,
+      audioResult: {
+        silenceRatio: 0.7,
+        hasVoiceover: false,
+        voiceoverRatio: 0,
+        hasMusicDetected: false,
+        musicAnalysisStatus: 'NO_SIGNAL_DETECTED' as const,
+        speechAnalysisStatus: 'NOT_ASSESSED' as const,
+        repeatedAudioStatus: 'NO_SIGNAL_DETECTED' as const,
+        segments: [{ start: 10, end: 14, type: 'silence' as const }],
+        repeatedAudioSegments: [],
+        detectors: {
+          audio_silence_volume: {
+            detectorName: 'ffmpeg_silence_and_volume',
+            version: '1.0.0',
+            status: 'NO_SIGNAL_DETECTED' as const,
+            executionDurationMs: 10,
+          },
+          audio_repeated_segments: {
+            detectorName: 'subband_spectral_audio_fingerprint',
+            version: '1.0.0',
+            status: 'NO_SIGNAL_DETECTED' as const,
+            executionDurationMs: 10,
+          },
+        },
+        ...(overrides?.audioResult || {}),
+      },
+      videoResult: {
+        scenesCount: 2,
+        averagePacingSeconds: 15,
+        framesSampled: 4,
+        hasSlideshowPattern: false,
+        repeatedFootageSegments: [],
+        repeatedFootageStatus: 'NO_SIGNAL_DETECTED' as const,
+        templateRepetitions: [],
+        tempFramesDir: '',
+        detectors: {
+          video_scene_cut: {
+            detectorName: 'ffmpeg_scene_select',
+            version: '1.0.0',
+            status: 'DETECTED' as const,
+            executionDurationMs: 10,
+          },
+          video_repeated_footage: {
+            detectorName: 'perceptual_hash_comparator',
+            version: '1.0.0',
+            status: 'NO_SIGNAL_DETECTED' as const,
+            executionDurationMs: 10,
+          },
+        },
+        videoOcr: {
+          status: 'NO_SIGNAL_DETECTED' as const,
+          executionStatus: 'NO_SIGNAL_DETECTED' as const,
+          framesInspected: 4,
+          totalCandidateFrames: 4,
+          coverageRatio: 1,
+          samplingCoverageRatio: 1,
+          timelineCoverageStatus: 'VERIFIED' as const,
+          timelineCoverageRatio: 1,
+          ocrExecutionSuccessRatio: 1,
+          plannedTimestamps: [0, 8, 16, 24],
+          extractedTimestamps: [0, 8, 16, 24],
+          succeededTimestamps: [0, 8, 16, 24],
+          framesTargeted: 4,
+          framesExtracted: 4,
+          framesExtractionFailed: 0,
+          framesAttempted: 4,
+          framesSucceeded: 4,
+          framesFailed: 0,
+          framesOcrFailed: 0,
+          framesSkipped: 0,
+          isPartial: false,
+          limitations: 'None',
+          executionDurationMs: 10,
+          detectedFrames: [],
+          allExtractedText: [],
+        },
+        ...(overrides?.videoResult || {}),
+      },
+      videoTitle: overrides?.videoTitle ?? 'Standard Creator Walkthrough',
+      videoDescription: overrides?.videoDescription ?? 'Clean creator notes.',
+      thumbnailMetadata: overrides?.thumbnailMetadata ?? null,
+      thumbnailProvided: overrides?.thumbnailProvided ?? false,
+      channelProfile: overrides?.channelProfile ?? null,
+      policyContext: overrides?.policyContext ?? {
+        policyVersion: baseManifest.policyVersion,
+        policySchemaVersion: baseManifest.policySchemaVersion,
+        policySnapshotChecksum: baseChecksum,
+        manifest: baseManifest,
+      },
+    });
+
+    const cloneCustomManifest = (
+      versionId: string,
+      mutator: (m: PolicyManifest) => void
+    ): { manifest: PolicyManifest; checksum: string } => {
+      const m = buildCanonicalBaselinePolicyManifest({ policyVersion: versionId, schemaVersion: '1.0.0' });
+      mutator(m);
+      return { manifest: m, checksum: computePolicySnapshotChecksum(m) };
+    };
+
+    // 6a. extendedSilenceThresholdSeconds & silentAudioRatioThreshold & titleClickbaitTriggers
+    const baseSilenceInput = makeMediaInput({
+      videoTitle: 'Exclusive Alpha Walkthrough',
+    });
+    const baseTimeline6a = runtimeEngine.generateEvidenceTimeline(baseSilenceInput);
+    assert(!baseTimeline6a.some((e) => e.type === 'extended_silence'), '4s silence does not trigger under baseline 6s threshold');
+    assert(baseTimeline6a.some((e) => e.type === 'acoustic_activity_unverified'), '0.7 silenceRatio is active under baseline 0.9 threshold');
+    assert(!baseTimeline6a.some((e) => e.type === 'title_content_mismatch'), 'Non-baseline title trigger does not fire under baseline manifest');
+
+    const custom6a = cloneCustomManifest('policy_v2.0.0', (m) => {
+      m.rules.extendedSilenceThresholdSeconds = 3;
+      m.rules.silentAudioRatioThreshold = 0.65;
+      m.rules.titleClickbaitTriggers = ['exclusive alpha'];
+    });
+    const custom6aInput = makeMediaInput({
+      videoTitle: 'Exclusive Alpha Walkthrough',
+      policyContext: {
+        policyVersion: 'policy_v2.0.0',
+        policySchemaVersion: '1.0.0',
+        policySnapshotChecksum: custom6a.checksum,
+        manifest: custom6a.manifest,
+      },
+    });
+    const customTimeline6a = runtimeEngine.generateEvidenceTimeline(custom6aInput);
+    const customReport6a = runtimeEngine.buildReport(custom6aInput, customTimeline6a);
+    assert(customTimeline6a.some((e) => e.type === 'extended_silence'), 'Custom extendedSilenceThresholdSeconds=3 catches 4s silence segment');
+    assert(customTimeline6a.some((e) => e.type === 'silent_audio_track'), 'Custom silentAudioRatioThreshold=0.65 treats 0.7 silenceRatio as silent');
+    assert(customTimeline6a.some((e) => e.type === 'title_content_mismatch'), 'Custom titleClickbaitTriggers + silentAudioRatioThreshold triggers title_content_mismatch');
+    assert(
+      customReport6a.policyConnections.find((p) => p.category === 'original_contribution')?.impact === 'Moderate Concern',
+      'policyConnections uses manifest silentAudioRatioThreshold'
+    );
+
+    // 6b. commercialKeywords & commercialDisclosureTerms
+    const descNoDisclosureInput = makeMediaInput({
+      videoDescription: 'Use partner voucher VIP20 for 20% off.',
+    });
+    assert(
+      !runtimeEngine.generateEvidenceTimeline(descNoDisclosureInput).some((e) => e.type === 'commercial_disclosure_missing'),
+      'Custom commercial keyword ignored by baseline manifest'
+    );
+    const custom6b = cloneCustomManifest('policy_v2.0.1', (m) => {
+      m.rules.commercialKeywords = ['partner voucher'];
+      m.rules.commercialDisclosureTerms = ['paid partnership'];
+    });
+    const descTriggered = runtimeEngine.generateEvidenceTimeline(
+      makeMediaInput({
+        videoDescription: 'Use partner voucher VIP20 for 20% off.',
+        policyContext: { policyVersion: 'policy_v2.0.1', policySnapshotChecksum: custom6b.checksum, manifest: custom6b.manifest },
+      })
+    );
+    assert(descTriggered.some((e) => e.type === 'commercial_disclosure_missing'), 'Custom commercialKeywords triggers disclosure warning');
+    const descDisclosed = runtimeEngine.generateEvidenceTimeline(
+      makeMediaInput({
+        videoDescription: 'Paid partnership: Use partner voucher VIP20 for 20% off.',
+        policyContext: { policyVersion: 'policy_v2.0.1', policySnapshotChecksum: custom6b.checksum, manifest: custom6b.manifest },
+      })
+    );
+    assert(!descDisclosed.some((e) => e.type === 'commercial_disclosure_missing'), 'Custom commercialDisclosureTerms clears disclosure warning');
+
+    // 6c. thumbnailMaxFileSizeBytes & thumbnailStandardAspect & thumbnailScore
+    const squareThumb = {
+      width: 1000,
+      height: 1000,
+      aspectRatio: '1:1',
+      isStandardAspect: false,
+      originalSize: 1.5 * 1024 * 1024,
+      ocrAnalysisStatus: 'NO_SIGNAL_DETECTED' as const,
+    };
+    const baseThumbInput = makeMediaInput({ thumbnailMetadata: squareThumb, thumbnailProvided: true });
+    const baseThumbTimeline = runtimeEngine.generateEvidenceTimeline(baseThumbInput);
+    const baseThumbReport = runtimeEngine.buildReport(baseThumbInput, baseThumbTimeline);
+    assert(baseThumbTimeline.some((e) => e.type === 'thumbnail_aspect_ratio'), '1:1 thumbnail flagged under baseline 16:9 aspect rule');
+    assert(!baseThumbTimeline.some((e) => e.type === 'thumbnail_file_size'), '1.5MB thumbnail passes baseline 2MB limit');
+    assert(baseThumbReport.thumbnailScore === 60, 'Non-standard thumbnail scores 60 under baseline 16:9');
+
+    const custom6c = cloneCustomManifest('policy_v2.0.2', (m) => {
+      m.rules.thumbnailStandardAspect = '1:1';
+      m.rules.thumbnailMaxFileSizeBytes = 1024 * 1024;
+    });
+    const customThumbInput = makeMediaInput({
+      thumbnailMetadata: squareThumb,
+      thumbnailProvided: true,
+      policyContext: { policyVersion: 'policy_v2.0.2', policySnapshotChecksum: custom6c.checksum, manifest: custom6c.manifest },
+    });
+    const customThumbTimeline = runtimeEngine.generateEvidenceTimeline(customThumbInput);
+    const customThumbReport = runtimeEngine.buildReport(customThumbInput, customThumbTimeline);
+    assert(!customThumbTimeline.some((e) => e.type === 'thumbnail_aspect_ratio'), '1:1 thumbnail passes when manifest sets thumbnailStandardAspect=1:1');
+    assert(customThumbTimeline.some((e) => e.type === 'thumbnail_file_size'), '1.5MB thumbnail flagged when manifest sets thumbnailMaxFileSizeBytes=1MB');
+    assert(customThumbReport.thumbnailScore === 90, 'Matching custom thumbnailStandardAspect=1:1 scores 90');
+
+    // 6d. overallRiskCriteria (warningsHighRiskMinCount, highWarningsMinCount, reusedContentHighRiskMinRatio, coreAnalyzerFailurePreventsLowRisk)
+    const twoWarnInput = makeMediaInput({
+      audioResult: {
+        segments: [
+          { start: 0, end: 8, type: 'silence' },
+          { start: 12, end: 20, type: 'silence' },
+        ],
+      },
+    });
+    const twoWarnReportBase = runtimeEngine.buildReport(twoWarnInput, runtimeEngine.generateEvidenceTimeline(twoWarnInput));
+    assert(twoWarnReportBase.overallRisk === 'NEEDS_REVIEW', '2 warnings yield NEEDS_REVIEW under baseline warningsHighRiskMinCount=3');
+
+    const customWarn2 = cloneCustomManifest('policy_v2.0.3', (m) => {
+      m.rules.overallRiskCriteria.warningsHighRiskMinCount = 2;
+    });
+    const twoWarnInputCustom = {
+      ...twoWarnInput,
+      policyContext: { policyVersion: 'policy_v2.0.3', policySnapshotChecksum: customWarn2.checksum, manifest: customWarn2.manifest },
+    };
+    const twoWarnReportCustom = runtimeEngine.buildReport(twoWarnInputCustom, runtimeEngine.generateEvidenceTimeline(twoWarnInputCustom));
+    assert(twoWarnReportCustom.overallRisk === 'HIGH_RISK', '2 warnings yield HIGH_RISK under manifest warningsHighRiskMinCount=2');
+
+    // highWarningsMinCount=2 prevents single high warning from triggering HIGH_RISK
+    const customHighMin2 = cloneCustomManifest('policy_v2.0.4', (m) => {
+      m.rules.overallRiskCriteria.highWarningsMinCount = 2;
+      m.rules.overallRiskCriteria.warningsHighRiskMinCount = 5;
+    });
+    const oneHighInput = makeMediaInput({
+      videoTitle: '100% cure guaranteed magic trick',
+      policyContext: { policyVersion: 'policy_v2.0.4', policySnapshotChecksum: customHighMin2.checksum, manifest: customHighMin2.manifest },
+    });
+    const oneHighTimeline = runtimeEngine.generateEvidenceTimeline(oneHighInput);
+    oneHighTimeline.push({
+      ...makeEvidenceItem(oneHighInput.scanId, 'ev_high_test', 'High severity finding'),
+      domain: 'title',
+      category: 'metadata_coherence',
+      severity: 'high',
+    });
+    const oneHighReport = runtimeEngine.buildReport(oneHighInput, oneHighTimeline);
+    assert(oneHighReport.overallRisk === 'NEEDS_REVIEW', 'Single high warning yields NEEDS_REVIEW when highWarningsMinCount=2');
+
+    // reusedContentHighRiskMinRatio=20 flips 30% reused content to HIGH_RISK
+    const reused9sInputBase = makeMediaInput({
+      videoResult: {
+        repeatedFootageStatus: 'DETECTED',
+        repeatedFootageSegments: [{ start: 2, end: 11, matchWithTimestamp: 15, similarity: 0.96, confidence: 0.95 }],
+      },
+    });
+    const reusedReportBase = runtimeEngine.buildReport(reused9sInputBase, runtimeEngine.generateEvidenceTimeline(reused9sInputBase));
+    assert(reusedReportBase.reusedContentRatio === 30 && reusedReportBase.overallRisk === 'NEEDS_REVIEW', '30% reused content is NEEDS_REVIEW under baseline ratio > 40');
+    const customReused20 = cloneCustomManifest('policy_v2.0.5', (m) => {
+      m.rules.overallRiskCriteria.reusedContentHighRiskMinRatio = 20;
+    });
+    const reused9sInputCustom = makeMediaInput({
+      videoResult: {
+        repeatedFootageStatus: 'DETECTED',
+        repeatedFootageSegments: [{ start: 2, end: 11, matchWithTimestamp: 15, similarity: 0.96, confidence: 0.95 }],
+      },
+      policyContext: { policyVersion: 'policy_v2.0.5', policySnapshotChecksum: customReused20.checksum, manifest: customReused20.manifest },
+    });
+    const reusedReportCustom = runtimeEngine.buildReport(reused9sInputCustom, runtimeEngine.generateEvidenceTimeline(reused9sInputCustom));
+    assert(reusedReportCustom.overallRisk === 'HIGH_RISK', '30% reused content is HIGH_RISK when reusedContentHighRiskMinRatio=20');
+
+    // coreAnalyzerFailurePreventsLowRisk=false allows LOW_RISK when only core analyzer failure exists
+    const coreFailInputBase = makeMediaInput({
+      videoResult: {
+        detectors: {
+          video_scene_cut: {
+            detectorName: 'ffmpeg_scene_select',
+            version: '1.0.0',
+            status: 'ANALYSIS_UNAVAILABLE',
+            failureReason: 'probe failed',
+            executionDurationMs: 0,
+          },
+        },
+      },
+    });
+    const coreFailBaseReport = runtimeEngine.buildReport(coreFailInputBase, runtimeEngine.generateEvidenceTimeline(coreFailInputBase));
+    assert(coreFailBaseReport.overallRisk === 'NEEDS_REVIEW', 'Core analyzer failure blocks LOW_RISK under baseline');
+    const customCoreAllow = cloneCustomManifest('policy_v2.0.6', (m) => {
+      m.rules.overallRiskCriteria.coreAnalyzerFailurePreventsLowRisk = false;
+    });
+    const coreFailInputCustom = makeMediaInput({
+      videoResult: {
+        detectors: {
+          video_scene_cut: {
+            detectorName: 'ffmpeg_scene_select',
+            version: '1.0.0',
+            status: 'ANALYSIS_UNAVAILABLE',
+            failureReason: 'probe failed',
+            executionDurationMs: 0,
+          },
+        },
+      },
+      policyContext: { policyVersion: 'policy_v2.0.6', policySnapshotChecksum: customCoreAllow.checksum, manifest: customCoreAllow.manifest },
+    });
+    const coreFailCustomReport = runtimeEngine.buildReport(coreFailInputCustom, runtimeEngine.generateEvidenceTimeline(coreFailInputCustom));
+    assert(coreFailCustomReport.overallRisk === 'LOW_RISK', 'Core analyzer failure allows LOW_RISK when coreAnalyzerFailurePreventsLowRisk=false');
+
+    // 6e. categoryScoringFormulas + safe AST evaluator + injection rejection
+    const customFormulas = cloneCustomManifest('policy_v2.0.7', (m) => {
+      m.authoritativeDisclaimer = 'Custom policy v2.0.7 advisory disclaimer.';
+      m.rules.rescanVerification.unassessedOriginalContributionRatio = 42;
+      m.rules.rescanVerification.unassessedTransformationScore = 55;
+      m.rules.categoryScoringFormulas = {
+        yppMonetization: 'min(100, 33 + (yppSignalsCount * 7))',
+        videoMonetization: 'min(100, 44 + (videoAudioWarningCount * 5))',
+        advertiserFriendly: 'min(100, 27 + (advertiserWarningCount * 9))',
+        copyrightSignals: 'min(100, 38 + (repeatedSegmentSignalsCount * 12))',
+      };
+    });
+    const formulaInput = makeMediaInput({
+      videoTitle: 'Guaranteed profit review',
+      audioResult: { segments: [{ start: 0, end: 8, type: 'silence' }] },
+      policyContext: { policyVersion: 'policy_v2.0.7', policySnapshotChecksum: customFormulas.checksum, manifest: customFormulas.manifest },
+    });
+    const formulaReport = runtimeEngine.buildReport(formulaInput, runtimeEngine.generateEvidenceTimeline(formulaInput));
+    assert(formulaReport.disclaimer === 'Custom policy v2.0.7 advisory disclaimer.', 'Custom manifest authoritativeDisclaimer applied');
+    assert(formulaReport.originalContributionRatio === 42 && formulaReport.originalContributionStatus === 'OBSERVED', 'Manifest unassessedOriginalContributionRatio applied');
+    assert(formulaReport.transformationScore === 55 && formulaReport.transformationStatus === 'OBSERVED', 'Manifest unassessedTransformationScore applied');
+    assert(formulaReport.riskCategories.yppMonetization.score === 40, `Expected custom yppScore=40, got ${formulaReport.riskCategories.yppMonetization.score}`);
+    assert(formulaReport.riskCategories.videoMonetization.score === 49, `Expected custom videoMonetizationScore=49, got ${formulaReport.riskCategories.videoMonetization.score}`);
+    assert(formulaReport.riskCategories.advertiserFriendly.score === 36, `Expected custom advertiserScore=36, got ${formulaReport.riskCategories.advertiserFriendly.score}`);
+    assert(formulaReport.riskCategories.copyrightSignals.score === 38, `Expected custom copyrightScore=38, got ${formulaReport.riskCategories.copyrightSignals.score}`);
+
+    const unsafeExpressions = [
+      'process.exit(1)',
+      'require("fs")',
+      'eval("1+1")',
+      'this.constructor',
+      'unknownVar + 5',
+      'reusedContentRatio; 1',
+      'reusedContentRatio[0]',
+      '10 / 0',
+    ];
+    for (const badExpr of unsafeExpressions) {
+      const check = validateSafeCategoryFormula(badExpr);
+      assert(check.valid === false, `Safe formula validator rejects unsafe expression: ${badExpr}`);
+      let threwEval = false;
+      try {
+        evaluateSafeCategoryFormula(badExpr, {
+          reusedContentRatio: 0,
+          hasSlideshowPattern: false,
+          yppSignalsCount: 0,
+          videoAudioHighCount: 0,
+          videoAudioWarningCount: 0,
+          advertiserHighCount: 0,
+          advertiserWarningCount: 0,
+          repeatedSegmentSignalsCount: 0,
+          thirdPartyFootageDeclared: false,
+        });
+      } catch (e: any) {
+        if (e instanceof UnsafePolicyFormulaError) threwEval = true;
+      }
+      assert(threwEval, `evaluateSafeCategoryFormula throws UnsafePolicyFormulaError for: ${badExpr}`);
+    }
+
+    const unsafeManifest = buildCanonicalBaselinePolicyManifest({ policyVersion: 'policy_unsafe_1', schemaVersion: '1.0.0' });
+    unsafeManifest.rules.categoryScoringFormulas.yppMonetization = 'process.exit(1)';
+    let rejectedSqliteUnsafe = false;
+    try {
+      await sqliteRepo.policyVersions.createPolicyVersion({ versionId: 'policy_unsafe_1', manifest: unsafeManifest });
+    } catch (e: any) {
+      if (e instanceof PolicyVersionValidationError) rejectedSqliteUnsafe = true;
+    }
+    assert(rejectedSqliteUnsafe, 'SQLite createPolicyVersion rejects unsafe scoring formula');
+
+    let rejectedMemUnsafe = false;
+    try {
+      await memRepo.policyVersions.createPolicyVersion({ versionId: 'policy_unsafe_1', manifest: unsafeManifest });
+    } catch (e: any) {
+      if (e instanceof PolicyVersionValidationError) rejectedMemUnsafe = true;
+    }
+    assert(rejectedMemUnsafe, 'InMemory createPolicyVersion rejects unsafe scoring formula');
+
+    // 6f. contextAnalyzer.sensitiveTerms & contextAnalyzer.inferredContexts
+    const customCtxManifest = cloneCustomManifest('policy_v2.0.8', (m) => {
+      m.rules.contextAnalyzer = {
+        sensitiveTerms: [
+          { term: 'banhammer', category: 'sensitive_terms', baseSeverity: 'high', contextPermitted: ['gaming'] },
+          { term: 'supernova profit', category: 'sensational_claims', baseSeverity: 'high', contextPermitted: [] },
+        ],
+        inferredContexts: ['gaming', 'mixed'],
+      };
+    });
+    assert(
+      !runtimeEngine
+        .generateEvidenceTimeline(makeMediaInput({ videoTitle: 'Supernova profit trick' }))
+        .some((e) => e.type === 'sensitive_title_term'),
+      'Custom term supernova profit ignored by baseline lexicon'
+    );
+    const customSensational = runtimeEngine.generateEvidenceTimeline(
+      makeMediaInput({
+        videoTitle: 'Supernova profit breakdown',
+        policyContext: { policyVersion: 'policy_v2.0.8', policySnapshotChecksum: customCtxManifest.checksum, manifest: customCtxManifest.manifest },
+      })
+    );
+    const customSensFinding = customSensational.find((e) => e.type === 'sensitive_title_term');
+    assert(customSensFinding && customSensFinding.severity === 'warning', 'Custom sensational_claims term flagged with warning scrutiny');
+
+    const banhammerMixed = runtimeEngine.generateEvidenceTimeline(
+      makeMediaInput({
+        videoTitle: 'How the banhammer works',
+        policyContext: { policyVersion: 'policy_v2.0.8', policySnapshotChecksum: customCtxManifest.checksum, manifest: customCtxManifest.manifest },
+      })
+    );
+    const banMixedFinding = banhammerMixed.find((e) => e.type === 'sensitive_title_term');
+    assert(
+      Boolean(banMixedFinding && banMixedFinding.details.includes('automated advertiser suitability reviews')),
+      'Custom sensitive_terms term requires contextual review when context is not permitted'
+    );
+
+    const banhammerGaming = runtimeEngine.generateEvidenceTimeline(
+      makeMediaInput({
+        videoTitle: 'Minecraft gameplay lets play of banhammer mod',
+        policyContext: { policyVersion: 'policy_v2.0.8', policySnapshotChecksum: customCtxManifest.checksum, manifest: customCtxManifest.manifest },
+      })
+    );
+    const banGamingFinding = banhammerGaming.find((e) => e.type === 'sensitive_title_term');
+    assert(
+      Boolean(banGamingFinding && banGamingFinding.details.includes('context appears to be gaming')),
+      'Custom sensitive_terms term marked permissible_in_context when gaming is in inferredContexts'
+    );
+
+    const customCtxNoGaming = cloneCustomManifest('policy_v2.0.9', (m) => {
+      m.rules.contextAnalyzer = {
+        sensitiveTerms: [
+          { term: 'banhammer', category: 'sensitive_terms', baseSeverity: 'high', contextPermitted: ['gaming'] },
+        ],
+        inferredContexts: ['mixed'],
+      };
+    });
+    const banNoGaming = runtimeEngine.generateEvidenceTimeline(
+      makeMediaInput({
+        videoTitle: 'Minecraft gameplay lets play of banhammer mod',
+        policyContext: { policyVersion: 'policy_v2.0.9', policySnapshotChecksum: customCtxNoGaming.checksum, manifest: customCtxNoGaming.manifest },
+      })
+    );
+    const banNoGamingFinding = banNoGaming.find((e) => e.type === 'sensitive_title_term');
+    assert(
+      Boolean(banNoGamingFinding && banNoGamingFinding.details.includes('automated advertiser suitability reviews')),
+      'Removing gaming from inferredContexts prevents gaming contextual modulation'
+    );
+
+    // 6g. rescanVerification rules & detectorMappings & riskSignalDetectors
+    const identicalSha = 'f'.repeat(64);
+    const origRescanReport = makeTestReport('scan_rescan_orig_1', 'policy_v1.0.0', baseChecksum);
+    origRescanReport.detectors = {
+      video_repeated_footage: {
+        detectorName: 'perceptual_hash_comparator',
+        version: '1.0.0',
+        status: 'DETECTED',
+        executionDurationMs: 10,
+      },
+    };
+    const revRescanReport = makeTestReport('scan_rescan_rev_1', 'policy_v1.0.0', baseChecksum);
+    revRescanReport.topIssues = [];
+    revRescanReport.detectors = {
+      video_repeated_footage: {
+        detectorName: 'custom_repeat_alias_v2',
+        version: '1.0.0',
+        status: 'DETECTED',
+        executionDurationMs: 10,
+      },
+    };
+    const rescanMeta = {
+      filename: 'rescan.mp4',
+      resolutionLabel: '720p',
+      fps: 30,
+      hasAudio: true,
+      isProxyUsed: false,
+      durationSeconds: 30,
+      originalSize: 1000,
+      width: 1280,
+      height: 720,
+      videoCodec: 'h264',
+      sha256: identicalSha,
+    };
+    const blockedByBase = runtimeEngine.canVerifyResolution(
+      'video_audio',
+      origRescanReport,
+      revRescanReport,
+      {
+        originalScanRecord: { status: 'COMPLETED', metadata: rescanMeta },
+        revisedScanRecord: { status: 'COMPLETED', metadata: rescanMeta },
+        policyManifest: baseManifest,
+      },
+      origRescanReport.topIssues[0]
+    );
+    assert(blockedByBase.verifiable === false, 'Baseline rescanVerification rejects identical SHA-256 and unknown detector alias');
+
+    const relaxedRescan = cloneCustomManifest('policy_v2.0.10', (m) => {
+      m.detectorMappings.video_repeated_footage = ['perceptual_hash_comparator', 'custom_repeat_alias_v2'];
+      m.rules.rescanVerification.requireSameMediaIdentityForUnmodifiedResolution = false;
+      m.rules.rescanVerification.requireRiskSignalDetectorsNoSignalDetected = false;
+    });
+    const allowedByRelaxed = runtimeEngine.canVerifyResolution(
+      'video_audio',
+      origRescanReport,
+      revRescanReport,
+      {
+        originalScanRecord: { status: 'COMPLETED', metadata: rescanMeta },
+        revisedScanRecord: { status: 'COMPLETED', metadata: rescanMeta },
+        policyManifest: relaxedRescan.manifest,
+      },
+      origRescanReport.topIssues[0]
+    );
+    assert(allowedByRelaxed.verifiable === true, 'Manifest rescanVerification flags + detectorMappings enable verification when relaxed');
+
+    // -------------------------------------------------------------------------
+    // 7. Integrity Fail-Closed, Pinned Queued Scan Survival & Effective Date
+    // -------------------------------------------------------------------------
+    console.log('\n[7. Integrity Fail-Closed, Pinned Queued Scan Survival & Effective Date]');
+    const integrityDbPath = path.join(tempDir, 'integrity_fail_closed.db');
+    const intRepo = new SqliteStorageRepository(integrityDbPath);
+    const seededBase = await intRepo.policyVersions.getActivePolicyVersion();
+    assert(seededBase !== null, 'Seeded baseline policy exists');
+    assert(
+      seededBase!.effectiveAt === BASELINE_POLICY_EFFECTIVE_AT,
+      `Baseline effectiveAt must stay ${BASELINE_POLICY_EFFECTIVE_AT}`
+    );
+    assert(
+      seededBase!.createdAt !== BASELINE_POLICY_EFFECTIVE_AT && !Number.isNaN(Date.parse(seededBase!.createdAt)),
+      'Baseline createdAt reflects actual runtime creation timestamp separate from effectiveAt'
+    );
+
+    const intUser = await intRepo.users.createUser('integrity_owner@videorisk.com', undefined, undefined, 25, 'creator');
+    const intMediaFile = path.join(tempDir, 'int_sample.mp4');
+    fs.writeFileSync(intMediaFile, 'sample-media-content');
+
+    const intOrch = new JobOrchestrator(
+      intRepo,
+      false,
+      {
+        mediaInspector: {
+          inspect: async () => ({
+            filename: 'int_sample.mp4',
+            durationSeconds: 30,
+            width: 1280,
+            height: 720,
+            resolutionLabel: '720p',
+            hasAudio: true,
+            videoCodec: 'h264',
+            audioCodec: 'aac',
+            fps: 30,
+            bitrateKbps: 1200,
+            originalSize: 22,
+            sha256: 'd'.repeat(64),
+            isProxyUsed: false,
+          }),
+        },
+        proxyGenerator: { generateProxyIfNeeded: async (p) => p },
+        audioProcessor: {
+          analyzeAudio: async () => ({
+            silenceRatio: 0.2,
+            hasVoiceover: true,
+            voiceoverRatio: 0.8,
+            hasMusicDetected: false,
+            musicAnalysisStatus: 'NO_SIGNAL_DETECTED',
+            speechAnalysisStatus: 'NOT_ASSESSED',
+            repeatedAudioStatus: 'NO_SIGNAL_DETECTED',
+            advertiserSpeechFlags: [],
+            transcriptSummary: '',
+            segments: [
+              { start: 0, end: 8, type: 'silence' },
+              { start: 10, end: 18, type: 'silence' },
+            ],
+            repeatedAudioSegments: [],
+            detectors: {
+              audio_silence_volume: { detectorName: 'ffmpeg_silence_and_volume', version: '1.0.0', status: 'NO_SIGNAL_DETECTED', executionDurationMs: 5 },
+              audio_repeated_segments: { detectorName: 'subband_spectral_audio_fingerprint', version: '1.0.0', status: 'NO_SIGNAL_DETECTED', executionDurationMs: 5 },
+            },
+          }),
+        },
+        videoProcessor: {
+          analyzeVideo: async () => ({
+            scenesCount: 2,
+            averagePacingSeconds: 15,
+            framesSampled: 4,
+            hasSlideshowPattern: false,
+            repeatedFootageSegments: [],
+            repeatedFootageStatus: 'NO_SIGNAL_DETECTED',
+            templateRepetitions: [],
+            tempFramesDir: '',
+            detectors: {
+              video_scene_cut: { detectorName: 'ffmpeg_scene_select', version: '1.0.0', status: 'DETECTED', executionDurationMs: 5 },
+              video_repeated_footage: { detectorName: 'perceptual_hash_comparator', version: '1.0.0', status: 'NO_SIGNAL_DETECTED', executionDurationMs: 5 },
+            },
+          }),
+          performVideoOcr: async () => ({
+            status: 'NO_SIGNAL_DETECTED',
+            executionStatus: 'NO_SIGNAL_DETECTED',
+            framesInspected: 4,
+            totalCandidateFrames: 4,
+            coverageRatio: 1,
+            samplingCoverageRatio: 1,
+            timelineCoverageStatus: 'VERIFIED',
+            timelineCoverageRatio: 1,
+            ocrExecutionSuccessRatio: 1,
+            plannedTimestamps: [0, 8, 16, 24],
+            extractedTimestamps: [0, 8, 16, 24],
+            succeededTimestamps: [0, 8, 16, 24],
+            framesTargeted: 4,
+            framesExtracted: 4,
+            framesExtractionFailed: 0,
+            framesAttempted: 4,
+            framesSucceeded: 4,
+            framesFailed: 0,
+            framesOcrFailed: 0,
+            framesSkipped: 0,
+            isPartial: false,
+            limitations: 'None',
+            executionDurationMs: 5,
+            detectedFrames: [],
+            allExtractedText: [],
+          }),
+          cleanupFrames: async () => {},
+        },
+        thumbnailInspector: { inspect: async () => null as any },
+        policyIntelligenceEngine: runtimeEngine,
+      },
+      process.env
+    );
+
+    // 7a. Direct fail-closed checks on PolicyIntelligenceEngine
+    let threwMissingManifest = false;
+    try {
+      runtimeEngine.buildReport(
+        makeMediaInput({
+          policyContext: { policyVersion: 'policy_v1.0.0', policySnapshotChecksum: baseChecksum, manifest: null },
+        }),
+        []
+      );
+    } catch (e: any) {
+      if (e instanceof PolicyManifestIntegrityError) threwMissingManifest = true;
+    }
+    assert(threwMissingManifest, 'PolicyIntelligenceEngine rejects VERSIONED execution without manifest');
+
+    let threwBadChecksum = false;
+    try {
+      runtimeEngine.generateEvidenceTimeline(
+        makeMediaInput({
+          policyContext: { policyVersion: 'policy_v1.0.0', policySnapshotChecksum: '0'.repeat(64), manifest: baseManifest },
+        })
+      );
+    } catch (e: any) {
+      if (e instanceof PolicyManifestIntegrityError) threwBadChecksum = true;
+    }
+    assert(threwBadChecksum, 'PolicyIntelligenceEngine rejects checksum mismatch fail-closed');
+
+    // 7b. Pinned queued scan survives activation of policy_v1.1.0 with different rules
+    const pinnedQueuedScan: ScanJob = {
+      id: 'scan_pinned_queued_v10',
+      userId: intUser.id,
+      videoTitle: 'Pinned Queued Scan',
+      videoFilename: 'int_sample.mp4',
+      videoPath: intMediaFile,
+      scanMode: 'standard',
+      status: 'QUEUED',
+      currentStage: 'Upload',
+      completedStages: ['Upload'],
+      creditsUsed: 0,
+      policyVersion: seededBase!.versionId,
+      policySnapshotChecksum: seededBase!.snapshotChecksum,
+      createdAt: '2026-08-01T10:00:00.000Z',
+    };
+    await intRepo.scans.createScan(pinnedQueuedScan);
+
+    const strictV11Manifest = buildCanonicalBaselinePolicyManifest({ policyVersion: 'policy_v1.1.0', schemaVersion: '1.0.0' });
+    strictV11Manifest.rules.overallRiskCriteria.warningsHighRiskMinCount = 2;
+    await intRepo.policyVersions.createPolicyVersion({
+      versionId: 'policy_v1.1.0',
+      schemaVersion: '1.0.0',
+      manifest: strictV11Manifest,
+      activate: true,
+      notes: 'Stricter threshold after scan queued',
+    });
+
+    const pinnedJob = await intRepo.queue.claimNextJob((intOrch as any).workerId, 60000);
+    await intOrch.executeJob(pinnedJob!);
+    const pinnedDoneScan = await intRepo.scans.getScan(pinnedQueuedScan.id);
+    const pinnedDoneReport = await intRepo.scans.getReport(pinnedQueuedScan.id);
+    assert(pinnedDoneScan?.status === 'COMPLETED', 'Pinned queued scan completed cleanly');
+    assert(pinnedDoneReport?.policyVersion === 'policy_v1.0.0', 'Pinned queued scan preserved policy_v1.0.0 instead of active policy_v1.1.0');
+    assert(pinnedDoneReport?.overallRisk === 'NEEDS_REVIEW', 'Pinned queued scan evaluated using policy_v1.0.0 rules (NEEDS_REVIEW), not policy_v1.1.0 (HIGH_RISK)');
+
+    // 7c. Missing pinned policy version MUST fail closed terminally (no fallback to active policy_v1.1.0)
+    const missingPinScan: ScanJob = {
+      id: 'scan_missing_pinned_policy',
+      userId: intUser.id,
+      videoTitle: 'Missing Policy Version Scan',
+      videoFilename: 'int_sample.mp4',
+      videoPath: intMediaFile,
+      scanMode: 'standard',
+      status: 'QUEUED',
+      currentStage: 'Upload',
+      completedStages: ['Upload'],
+      creditsUsed: 0,
+      policyVersion: 'policy_nonexistent_9.9.9',
+      createdAt: '2026-08-01T10:05:00.000Z',
+    };
+    await intRepo.scans.createScan(missingPinScan);
+    const missingPinJob = await intRepo.queue.claimNextJob((intOrch as any).workerId, 60000);
+    await intOrch.executeJob(missingPinJob!);
+    const missingPinScanAfter = await intRepo.scans.getScan(missingPinScan.id);
+    const missingPinJobAfter = await intRepo.queue.getJobByScanId(missingPinScan.id);
+    const missingPinHist = await intRepo.detectionHistory.getHistoryByScan(missingPinScan.id, intUser.id);
+    assert(missingPinScanAfter?.status === 'FAILED', 'Missing pinned policy fails scan terminally');
+    assert(missingPinJobAfter?.status === 'FAILED' && missingPinJobAfter?.attempts === 1, 'Missing pinned policy fails terminally on attempt 1 without retries');
+    assert(missingPinHist.some((h) => h.resultStatus === 'NOT VERIFIED'), 'Missing pinned policy logs NOT VERIFIED history event');
+
+    // 7d. Tampered DB policy manifest triggers CHECKSUM_MISMATCH and JobOrchestrator terminal failure
+    const tamperedManifest = JSON.parse(JSON.stringify(strictV11Manifest));
+    tamperedManifest.rules.extendedSilenceThresholdSeconds = 999;
+    // Drop trigger on isolated test DB solely to simulate out-of-band DB corruption
+    intRepo.db.exec('DROP TRIGGER IF EXISTS trg_policy_versions_immutable_update;');
+    intRepo.db.prepare('UPDATE policy_versions SET manifest_json = ? WHERE version_id = ?').run(
+      JSON.stringify(tamperedManifest),
+      'policy_v1.1.0'
+    );
+    const tamperedLoaded = await intRepo.policyVersions.getPolicyVersion('policy_v1.1.0');
+    assert(
+      tamperedLoaded?.integrityVerified === false && tamperedLoaded?.integrityStatus === 'CHECKSUM_MISMATCH',
+      'Tampered SQLite policy_versions row detected as CHECKSUM_MISMATCH'
+    );
+
+    const userBeforeTamper = await intRepo.users.getUser(intUser.id);
+    const tamperedScan: ScanJob = {
+      id: 'scan_tampered_policy_exec',
+      userId: intUser.id,
+      videoTitle: 'Tampered Policy Execution',
+      videoFilename: 'int_sample.mp4',
+      videoPath: intMediaFile,
+      scanMode: 'standard',
+      status: 'QUEUED',
+      currentStage: 'Upload',
+      completedStages: ['Upload'],
+      creditsUsed: 0,
+      createdAt: '2026-08-01T10:10:00.000Z',
+    };
+    await intRepo.scans.createScan(tamperedScan);
+    const tamperedJob = await intRepo.queue.claimNextJob((intOrch as any).workerId, 60000);
+    await intOrch.executeJob(tamperedJob!);
+    const tamperedScanAfter = await intRepo.scans.getScan(tamperedScan.id);
+    const tamperedJobAfter = await intRepo.queue.getJobByScanId(tamperedScan.id);
+    const tamperedReportAfter = await intRepo.scans.getReport(tamperedScan.id);
+    const tamperedUserAfter = await intRepo.users.getUser(intUser.id);
+    assert(tamperedScanAfter?.status === 'FAILED', 'Tampered active policy causes terminal scan failure');
+    assert(tamperedJobAfter?.status === 'FAILED' && tamperedJobAfter?.attempts === 1, 'Tampered active policy fails terminally on attempt 1 without retries');
+    assert(tamperedReportAfter === null, 'Tampered policy produces NO fallback RiskReport');
+    assert(tamperedUserAfter?.creditsRemaining === userBeforeTamper?.creditsRemaining && tamperedScanAfter?.creditsUsed === 0, 'Tampered policy failure charges 0 credits');
+
+    // -------------------------------------------------------------------------
+    // 8. Explicit LEGACY_UNVERSIONED Execution (No Retroactive Policy Fabrication)
+    // -------------------------------------------------------------------------
+    console.log('\n[8. Explicit LEGACY_UNVERSIONED Execution]');
+    intRepo.db.exec('DROP TRIGGER IF EXISTS trg_policy_versions_prevent_delete;');
+    intRepo.db.prepare('DELETE FROM policy_versions').run();
+    assert((await intRepo.policyVersions.listPolicyVersions()).length === 0, 'Cleared policy_versions for unversioned test');
+
+    const unversionedExecScan: ScanJob = {
+      id: 'scan_unversioned_exec',
+      userId: intUser.id,
+      videoTitle: 'Unversioned Pipeline Execution',
+      videoFilename: 'int_sample.mp4',
+      videoPath: intMediaFile,
+      scanMode: 'standard',
+      status: 'QUEUED',
+      currentStage: 'Upload',
+      completedStages: ['Upload'],
+      creditsUsed: 0,
+      policyVersion: null,
+      policySnapshotChecksum: null,
+      createdAt: '2026-08-01T10:20:00.000Z',
+    };
+    await intRepo.scans.createScan(unversionedExecScan);
+    const unversionedJob = await intRepo.queue.claimNextJob((intOrch as any).workerId, 60000);
+    await intOrch.executeJob(unversionedJob!);
+
+    const unvScanDone = await intRepo.scans.getScan(unversionedExecScan.id);
+    const unvReportDone = await intRepo.scans.getReport(unversionedExecScan.id);
+    assert(unvScanDone?.status === 'COMPLETED', 'Scan without active policy completes explicitly');
+    assert(unvScanDone?.policyVersion === null && unvScanDone?.policyStatus === 'LEGACY_UNVERSIONED', 'Scan remains LEGACY_UNVERSIONED without fabricating version');
+    assert(unvReportDone?.policyVersion === null && unvReportDone?.policyStatus === 'LEGACY_UNVERSIONED', 'Report explicitly marked LEGACY_UNVERSIONED');
+    assert((await intRepo.policyVersions.listPolicyVersions()).length === 0, 'No retroactive policy version inserted during unversioned scan execution');
+
+    let rejectedContradictoryLegacy = false;
+    try {
+      runtimeEngine.buildReport(
+        makeMediaInput({
+          policyContext: { policyVersion: null, policyStatus: 'VERSIONED' },
+        }),
+        []
+      );
+    } catch (e: any) {
+      if (e instanceof PolicyManifestIntegrityError) rejectedContradictoryLegacy = true;
+    }
+    assert(rejectedContradictoryLegacy, 'Contradictory null policyVersion + VERSIONED policyStatus rejected fail-closed');
+
+    await intRepo.close();
 
     console.log('\n======================================================');
     console.log(`TEST SUITE 33 COMPLETE: All Moat Foundation assertions passed! (DB=${testDbResolution.resolvedPath})`);
