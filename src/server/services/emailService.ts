@@ -136,8 +136,8 @@ export function resolveSmtpConfiguration(
     };
   }
 
-  // Reject header injection characters in From address
-  if (/[\r\n]/.test(from)) {
+  // Reject header injection characters, null bytes, or malformed From address without @
+  if (/[\r\n\0]/.test(from) || !from.includes('@')) {
     return {
       configured: false,
       host,

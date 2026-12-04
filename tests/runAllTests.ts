@@ -162,6 +162,10 @@ async function main() {
     const { runMoatFoundationCompletionTests } = await import('./moat_foundation_completion.test');
     await runMoatFoundationCompletionTests();
 
+    // Run Suite 34: Commercial & Security Verification Matrix
+    const { runCommercialSecurityVerificationTests } = await import('./commercial_security_verification.test');
+    await runCommercialSecurityVerificationTests();
+
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(2);
     console.log(`\n🎉 ALL AUTOMATED VERIFICATION SUITES COMPLETED SUCCESSFULLY in ${elapsed}s!`);
     process.exit(0);

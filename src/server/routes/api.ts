@@ -3116,8 +3116,18 @@ apiRouter.post('/scans/demo', async (req: Request, res: Response) => {
       scanMode = 'standard',
       videoTitle,
       videoDescription,
-      hasThumbnail = false
+      hasThumbnail = false,
+      userId: clientSuppliedUserId
     } = req.body;
+
+    if (
+      clientSuppliedUserId !== undefined &&
+      clientSuppliedUserId !== null &&
+      String(clientSuppliedUserId).trim() !== '' &&
+      String(clientSuppliedUserId) !== user.id
+    ) {
+      return res.status(403).json({ error: 'Access denied: Invalid user attribution.' });
+    }
 
     // Strict Parent Scan Ownership & Eligibility Validation
     const rawParentId = req.body.parentScanId;
@@ -3139,8 +3149,9 @@ apiRouter.post('/scans/demo', async (req: Request, res: Response) => {
 
     const fixture = getDemoFixture(demoType === 'revised' ? 'revised' : 'problematic');
 
+    const demoRand = crypto.randomBytes(4).toString('hex');
     const demoFilename = fixture.videoFilename;
-    const demoPath = path.join(uploadDir, `demo_${Date.now()}_${demoFilename}`);
+    const demoPath = path.join(uploadDir, `demo_${Date.now()}_${demoRand}_${demoFilename}`);
     fs.copyFileSync(fixture.videoPath, demoPath);
 
     // Record upload for user ownership isolation & retention cleanup
@@ -3160,7 +3171,7 @@ apiRouter.post('/scans/demo', async (req: Request, res: Response) => {
 
     if (hasThumbnail && fs.existsSync(fixture.thumbnailPath)) {
       demoThumbFilename = fixture.thumbnailFilename;
-      demoThumbPath = path.join(uploadDir, `demo_thumb_${Date.now()}.jpg`);
+      demoThumbPath = path.join(uploadDir, `demo_thumb_${Date.now()}_${demoRand}.jpg`);
       fs.copyFileSync(fixture.thumbnailPath, demoThumbPath);
       const thumbStats = fs.statSync(demoThumbPath);
       await storage.uploads.recordUpload({
@@ -3191,7 +3202,7 @@ apiRouter.post('/scans/demo', async (req: Request, res: Response) => {
       });
     }
 
-    const scanId = `scan_demo_${Date.now()}`;
+    const scanId = `scan_demo_${Date.now()}_${demoRand}`;
     const activePolicy = await resolveActivePolicyAttribution();
     const scanJob: ScanJob = {
       id: scanId,

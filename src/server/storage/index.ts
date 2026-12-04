@@ -1233,6 +1233,11 @@ export class InMemoryStorageRepository implements IStorageRepository {
           if (item.scanId && item.scanId !== scanId) {
             throw new Error(`Tenant/scan boundary violation: evidence item ${item.id} scanId ${item.scanId} does not match ${scanId}`);
           }
+          for (const [otherScanId, otherItems] of Object.entries(state.evidence)) {
+            if (otherScanId !== scanId && otherItems.some((e) => e.id === item.id)) {
+              throw new Error(`Tenant/scan boundary violation: evidence item ${item.id} already belongs to another scan`);
+            }
+          }
           const normalized = { ...item, scanId };
           const stage = deriveEvidenceStage(normalized);
           const metadataJson = buildCanonicalEvidenceMetadataJson(
@@ -2348,28 +2353,103 @@ export class InMemoryStorageRepository implements IStorageRepository {
   }
 
   public async createBackup(targetDir?: string): Promise<{ backupPath: string; timestamp: string; sizeBytes: number }> {
-    const backupDir = targetDir || path.resolve(process.cwd(), 'backups');
+    if (targetDir !== undefined) {
+      if (typeof targetDir !== 'string' || targetDir.trim() === '') {
+        throw new Error('Invalid backup directory: targetDir must be a non-empty string.');
+      }
+      if (/[\0\r\n]/.test(targetDir)) {
+        throw new Error('Invalid backup directory: contains unsafe control characters.');
+      }
+    }
+    const backupDir = targetDir ? path.resolve(targetDir.trim()) : path.resolve(process.cwd(), 'backups');
     if (!fs.existsSync(backupDir)) {
-      fs.mkdirSync(backupDir, { recursive: true });
+      fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
     }
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backupFilename = `videorisk_mem_backup_${timestamp}.json`;
+    const uniqueSuffix = crypto.randomBytes(4).toString('hex');
+    const backupFilename = `videorisk_mem_backup_${timestamp}_${uniqueSuffix}.json`;
     const backupPath = path.resolve(backupDir, backupFilename);
+    if (fs.existsSync(backupPath)) {
+      throw new Error(`Refusing to overwrite existing backup file at: ${backupPath}`);
+    }
     const content = JSON.stringify(this.state, null, 2);
-    fs.writeFileSync(backupPath, content, 'utf-8');
-    return {
-      backupPath,
-      timestamp,
-      sizeBytes: Buffer.byteLength(content)
-    };
+    try {
+      fs.writeFileSync(backupPath, content, { encoding: 'utf-8', mode: 0o600 });
+      return {
+        backupPath,
+        timestamp,
+        sizeBytes: Buffer.byteLength(content)
+      };
+    } catch (err) {
+      if (fs.existsSync(backupPath)) {
+        try { fs.unlinkSync(backupPath); } catch { /* ignore */ }
+      }
+      throw err;
+    }
   }
 
   public async restoreBackup(backupPath: string, targetPath?: string): Promise<{ restored: boolean; recordCounts: Record<string, number> }> {
-    if (!fs.existsSync(backupPath)) {
-      throw new Error(`Backup file does not exist at: ${backupPath}`);
+    if (!backupPath || typeof backupPath !== 'string' || backupPath.trim() === '') {
+      throw new Error('Invalid backupPath: must be a non-empty string.');
     }
-    const raw = fs.readFileSync(backupPath, 'utf-8');
+    if (/[\0\r\n]/.test(backupPath)) {
+      throw new Error('Invalid backupPath: contains unsafe control characters.');
+    }
+    const resolvedBackupPath = path.resolve(backupPath.trim());
+    if (!fs.existsSync(resolvedBackupPath)) {
+      throw new Error(`Backup file does not exist at: ${resolvedBackupPath}`);
+    }
+    if (!fs.statSync(resolvedBackupPath).isFile()) {
+      throw new Error(`Backup path is not a regular file: ${resolvedBackupPath}`);
+    }
+
+    if (targetPath !== undefined) {
+      if (typeof targetPath !== 'string' || targetPath.trim() === '') {
+        throw new Error('Invalid targetPath: must be a non-empty string.');
+      }
+      if (/[\0\r\n]/.test(targetPath)) {
+        throw new Error('Invalid targetPath: contains unsafe control characters.');
+      }
+      const resolvedDest = path.resolve(targetPath.trim());
+      if (fs.existsSync(resolvedDest)) {
+        throw new Error(`Refusing to overwrite existing file at restore target: ${resolvedDest}`);
+      }
+      if (this.dataFile && path.resolve(this.dataFile) === resolvedDest) {
+        throw new Error(`Refusing restore: destination path targets active store file: ${resolvedDest}`);
+      }
+      if (path.basename(resolvedDest) === 'videorisk.db') {
+        throw new Error(`Refusing restore: destination path targets production database filename: ${resolvedDest}`);
+      }
+    }
+
+    const raw = fs.readFileSync(resolvedBackupPath, 'utf-8');
     const data = JSON.parse(raw);
+    if (
+      !data ||
+      typeof data !== 'object' ||
+      Array.isArray(data) ||
+      !data.users ||
+      typeof data.users !== 'object' ||
+      !data.scans ||
+      typeof data.scans !== 'object'
+    ) {
+      throw new Error('Invalid memory store backup schema: missing required users or scans object.');
+    }
+
+    if (targetPath) {
+      const resolvedDest = path.resolve(targetPath.trim());
+      const destDir = path.dirname(resolvedDest);
+      if (!fs.existsSync(destDir)) {
+        fs.mkdirSync(destDir, { recursive: true, mode: 0o700 });
+      }
+      fs.writeFileSync(resolvedDest, raw, { encoding: 'utf-8', mode: 0o600 });
+    }
+
+    const evidenceCount = Object.values(data.evidence || {}).reduce<number>(
+      (sum, arr) => sum + (Array.isArray(arr) ? arr.length : 0),
+      0
+    );
+
     return {
       restored: true,
       recordCounts: {
@@ -2379,7 +2459,15 @@ export class InMemoryStorageRepository implements IStorageRepository {
         subscriptions: Object.keys(data.subscriptions || {}).length,
         webhookEvents: Object.keys(data.webhookEvents || {}).length,
         creditTransactions: Array.isArray(data.creditTransactions) ? data.creditTransactions.length : 0,
-        analyticsEvents: Array.isArray(data.analyticsEvents) ? data.analyticsEvents.length : 0
+        analyticsEvents: Array.isArray(data.analyticsEvents) ? data.analyticsEvents.length : 0,
+        evidence: evidenceCount,
+        fingerprints: Object.keys(data.fingerprints || {}).length,
+        detectionHistory: Array.isArray(data.detectionHistory) ? data.detectionHistory.length : 0,
+        policyVersions: Object.keys(data.policyVersions || {}).length,
+        outcomeFeedback: Array.isArray(data.outcomeFeedback) ? data.outcomeFeedback.length : 0,
+        channelProfiles: Object.keys(data.channelProfiles || {}).length,
+        channelIntelligence: Object.keys(data.channelIntelligence || {}).length,
+        billingAuditArchive: Array.isArray(data.billingAuditArchive) ? data.billingAuditArchive.length : 0,
       }
     };
   }

@@ -3413,7 +3413,7 @@ export class BillingService {
       throw err;
     }
 
-    const user = await storage.users.getUser(userId);
+    const user = await this.getActiveStorage().users.getUser(userId);
     if (!user) {
       const err: any = new Error('User not found.');
       err.statusCode = 404;

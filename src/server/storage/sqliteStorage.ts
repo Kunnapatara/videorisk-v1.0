@@ -81,7 +81,11 @@ import {
   isValidAnalyticsEventName,
   sanitizeAnalyticsProperties
 } from '../services/analyticsSanitizer';
-import { validateTestDatabaseTarget } from './testIsolation';
+import {
+  validateTestDatabaseTarget,
+  isTargetingProduction,
+  canonicalizeDatabaseTarget,
+} from './testIsolation';
 import { isProductionEnvironment } from '../config/environment';
 import { isVerifiedOwnerUser } from '../services/ownerAuth';
 import {
@@ -2652,6 +2656,7 @@ export class SqliteStorageRepository implements IStorageRepository {
         }
 
         db.prepare('DELETE FROM evidence WHERE scan_id = ?').run(scanId);
+        const existingIdStmt = db.prepare('SELECT scan_id, user_id FROM evidence WHERE id = ?');
         const stmt = db.prepare(`
           INSERT INTO evidence (
             id, scan_id, user_id, domain, source, stage,
@@ -2659,8 +2664,6 @@ export class SqliteStorageRepository implements IStorageRepository {
             provenance, integrity_sha256, metadata_json, data_json, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
-            scan_id = excluded.scan_id,
-            user_id = excluded.user_id,
             domain = excluded.domain,
             source = excluded.source,
             stage = excluded.stage,
@@ -2673,11 +2676,16 @@ export class SqliteStorageRepository implements IStorageRepository {
             metadata_json = excluded.metadata_json,
             data_json = excluded.data_json,
             updated_at = excluded.updated_at
+          WHERE evidence.scan_id = excluded.scan_id
         `);
         const now = new Date().toISOString();
         for (const item of items) {
           if (item.scanId && item.scanId !== scanId) {
             throw new Error(`Tenant/scan boundary violation: evidence item ${item.id} scanId ${item.scanId} does not match ${scanId}`);
+          }
+          const existingRow = existingIdStmt.get(item.id) as { scan_id: string; user_id: string } | undefined;
+          if (existingRow && existingRow.scan_id !== scanId) {
+            throw new Error(`Tenant/scan boundary violation: evidence item ${item.id} already belongs to another scan`);
           }
           const normalized: EvidenceItem = { ...item, scanId };
           const stage = deriveEvidenceStage(normalized);
@@ -3999,84 +4007,240 @@ export class SqliteStorageRepository implements IStorageRepository {
    * Uses SQLite VACUUM INTO to safely snapshot active databases even under WAL mode.
    */
   public async createBackup(targetDir?: string): Promise<{ backupPath: string; timestamp: string; sizeBytes: number }> {
-    const backupDir = targetDir || path.resolve(process.cwd(), 'backups');
+    if (targetDir !== undefined) {
+      if (typeof targetDir !== 'string' || targetDir.trim() === '') {
+        throw new Error('Invalid backup directory: targetDir must be a non-empty string.');
+      }
+      if (/[\0\r\n]/.test(targetDir)) {
+        throw new Error('Invalid backup directory: contains unsafe control characters.');
+      }
+    }
+
+    const backupDir = targetDir ? path.resolve(targetDir.trim()) : path.resolve(process.cwd(), 'backups');
     if (!fs.existsSync(backupDir)) {
-      fs.mkdirSync(backupDir, { recursive: true });
+      fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
     }
 
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backupFilename = `videorisk_backup_${timestamp}.db`;
+    const uniqueSuffix = crypto.randomBytes(4).toString('hex');
+    const backupFilename = `videorisk_backup_${timestamp}_${uniqueSuffix}.db`;
     const backupPath = path.resolve(backupDir, backupFilename);
 
-    // VACUUM INTO creates a pristine, consistent copy of the database without holding long exclusive locks
-    // or copying inconsistent WAL pages.
-    this.db.exec(`VACUUM INTO '${backupPath}';`);
+    if (fs.existsSync(backupPath)) {
+      throw new Error(`Refusing to overwrite existing backup file at: ${backupPath}`);
+    }
 
-    const stats = fs.statSync(backupPath);
-    return {
-      backupPath,
-      timestamp,
-      sizeBytes: stats.size
-    };
+    let canonicalActiveDb: string;
+    try {
+      canonicalActiveDb = canonicalizeDatabaseTarget(this.dbPath);
+    } catch {
+      canonicalActiveDb = path.resolve(this.dbPath);
+    }
+    let canonicalBackupTarget: string;
+    try {
+      canonicalBackupTarget = canonicalizeDatabaseTarget(backupPath);
+    } catch {
+      canonicalBackupTarget = backupPath;
+    }
+    if (canonicalBackupTarget === canonicalActiveDb || isTargetingProduction(backupPath, this.env)) {
+      throw new Error(`Refusing to write backup over active or production database target: ${backupPath}`);
+    }
+
+    let createdBackupFile = false;
+    try {
+      // VACUUM INTO creates a pristine, consistent copy of the database without holding long exclusive locks
+      // or copying inconsistent WAL pages. Escape single quotes to prevent SQL syntax issues or injection.
+      const escapedBackupPath = backupPath.replace(/'/g, "''");
+      this.db.exec(`VACUUM INTO '${escapedBackupPath}';`);
+      createdBackupFile = true;
+
+      try {
+        fs.chmodSync(backupPath, 0o600);
+      } catch {
+        // Best-effort restrictive permissions on non-POSIX filesystems
+      }
+
+      // Immediately verify generated backup integrity
+      const verifyDb = new DatabaseSync(backupPath, { readOnly: true });
+      try {
+        const integrityCheck = (verifyDb.prepare('PRAGMA integrity_check;').get() as any)?.integrity_check;
+        if (integrityCheck !== 'ok') {
+          throw new Error(`Generated backup integrity check failed: ${integrityCheck}`);
+        }
+      } finally {
+        verifyDb.close();
+      }
+
+      const stats = fs.statSync(backupPath);
+      return {
+        backupPath,
+        timestamp,
+        sizeBytes: stats.size
+      };
+    } catch (err) {
+      if (createdBackupFile && fs.existsSync(backupPath)) {
+        try { fs.unlinkSync(backupPath); } catch { /* ignore cleanup errors */ }
+      }
+      throw err;
+    }
   }
 
   /**
    * Verifies and restores a backup file into an isolated destination path.
-   * Performs integrity check and migration validation on the restored database.
+   * Performs integrity check, foreign key check, required schema/Moat table check,
+   * and migration compatibility validation on the restored database.
    */
   public async restoreBackup(backupPath: string, targetPath?: string): Promise<{ restored: boolean; recordCounts: Record<string, number> }> {
-    if (!fs.existsSync(backupPath)) {
-      throw new Error(`Backup file does not exist at: ${backupPath}`);
+    if (!backupPath || typeof backupPath !== 'string' || backupPath.trim() === '') {
+      throw new Error('Invalid backupPath: must be a non-empty string.');
+    }
+    if (/[\0\r\n]/.test(backupPath)) {
+      throw new Error('Invalid backupPath: contains unsafe control characters.');
     }
 
-    const destPath = targetPath || path.resolve(os.tmpdir(), `videorisk_restored_${Date.now()}.db`);
+    const resolvedBackupPath = path.resolve(backupPath.trim());
+    if (!fs.existsSync(resolvedBackupPath)) {
+      throw new Error(`Backup file does not exist at: ${resolvedBackupPath}`);
+    }
+    const backupStat = fs.statSync(resolvedBackupPath);
+    if (!backupStat.isFile()) {
+      throw new Error(`Backup path is not a regular file: ${resolvedBackupPath}`);
+    }
+
+    if (targetPath !== undefined) {
+      if (typeof targetPath !== 'string' || targetPath.trim() === '') {
+        throw new Error('Invalid targetPath: must be a non-empty string.');
+      }
+      if (/[\0\r\n]/.test(targetPath)) {
+        throw new Error('Invalid targetPath: contains unsafe control characters.');
+      }
+    }
+
+    const destPath = targetPath
+      ? path.resolve(targetPath.trim())
+      : path.resolve(os.tmpdir(), `videorisk_restored_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.db`);
+
+    if (fs.existsSync(destPath)) {
+      throw new Error(`Refusing to overwrite existing database file at restore target: ${destPath}`);
+    }
+
     const destDir = path.dirname(destPath);
     if (!fs.existsSync(destDir)) {
-      fs.mkdirSync(destDir, { recursive: true });
+      fs.mkdirSync(destDir, { recursive: true, mode: 0o700 });
     }
 
-    fs.copyFileSync(backupPath, destPath);
-
-    // Open isolated test connection to verify integrity
-    const restoredDb = new DatabaseSync(destPath);
+    let canonicalActiveDb: string;
     try {
+      canonicalActiveDb = canonicalizeDatabaseTarget(this.dbPath);
+    } catch {
+      canonicalActiveDb = path.resolve(this.dbPath);
+    }
+    let canonicalDest: string;
+    try {
+      canonicalDest = canonicalizeDatabaseTarget(destPath);
+    } catch {
+      throw new Error(`Refusing restore: destination path cannot be safely canonicalized: ${destPath}`);
+    }
+
+    if (canonicalDest === canonicalActiveDb || isTargetingProduction(destPath, this.env)) {
+      throw new Error(`Refusing restore: destination path targets active or production database: ${destPath}`);
+    }
+
+    fs.copyFileSync(resolvedBackupPath, destPath);
+    try {
+      fs.chmodSync(destPath, 0o600);
+    } catch {
+      // Best-effort restrictive permissions
+    }
+
+    let restoredDb: DatabaseSync | null = null;
+    try {
+      // Open isolated test connection to verify integrity, FK consistency, tables, and migrations
+      restoredDb = new DatabaseSync(destPath);
       const integrityCheck = (restoredDb.prepare('PRAGMA integrity_check;').get() as any)?.integrity_check;
       if (integrityCheck !== 'ok') {
         throw new Error(`Restored database integrity check failed: ${integrityCheck}`);
       }
 
-      const usersCount = (restoredDb.prepare('SELECT COUNT(*) as c FROM users;').get() as any)?.c || 0;
-      const scansCount = (restoredDb.prepare('SELECT COUNT(*) as c FROM scans;').get() as any)?.c || 0;
-      const reportsCount = (restoredDb.prepare('SELECT COUNT(*) as c FROM reports;').get() as any)?.c || 0;
-      const subscriptionsCount = (restoredDb.prepare('SELECT COUNT(*) as c FROM subscriptions;').get() as any)?.c || 0;
-      const webhookEventsCount = (restoredDb.prepare('SELECT COUNT(*) as c FROM webhook_events;').get() as any)?.c || 0;
-      const creditTransactionsCount = (restoredDb.prepare('SELECT COUNT(*) as c FROM credit_transactions;').get() as any)?.c || 0;
-      let analyticsEventsCount = 0;
-      try {
-        const hasAnalyticsTable = restoredDb
-          .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'analytics_events';")
-          .get() as any;
-        if (hasAnalyticsTable) {
-          analyticsEventsCount = (restoredDb.prepare('SELECT COUNT(*) as c FROM analytics_events;').get() as any)?.c || 0;
-        }
-      } catch {
-        analyticsEventsCount = 0;
+      restoredDb.exec('PRAGMA foreign_keys = ON;');
+      const fkViolations = restoredDb.prepare('PRAGMA foreign_key_check;').all() as any[];
+      if (fkViolations.length > 0) {
+        throw new Error(`Restored database failed foreign_key_check (${fkViolations.length} violation(s))`);
       }
+
+      const requiredTables = [
+        'schema_migrations',
+        'users',
+        'scans',
+        'reports',
+        'subscriptions',
+        'webhook_events',
+        'credit_transactions',
+        'evidence',
+        'video_fingerprints',
+        'detection_history',
+        'policy_versions',
+        'outcome_feedback',
+        'channel_profiles',
+        'channel_intelligence',
+        'billing_audit_archive',
+        'job_queue',
+      ];
+      const existingTableRows = restoredDb
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table';")
+        .all() as Array<{ name: string }>;
+      const existingTables = new Set(existingTableRows.map((r) => r.name));
+      const missingTables = requiredTables.filter((tbl) => !existingTables.has(tbl));
+      if (missingTables.length > 0) {
+        throw new Error(`Restored database is missing required schema tables: ${missingTables.join(', ')}`);
+      }
+
+      const migRow = restoredDb.prepare('SELECT MAX(version) as maxVersion FROM schema_migrations;').get() as any;
+      const maxMigrationVersion = Number(migRow?.maxVersion ?? 0);
+      if (!Number.isInteger(maxMigrationVersion) || maxMigrationVersion < 16) {
+        throw new Error(`Restored database migration version (${maxMigrationVersion}) is incompatible (expected >= 16).`);
+      }
+
+      const countTable = (tbl: string): number => {
+        if (!existingTables.has(tbl)) return 0;
+        return Number((restoredDb!.prepare(`SELECT COUNT(*) as c FROM ${tbl};`).get() as any)?.c || 0);
+      };
 
       return {
         restored: true,
         recordCounts: {
-          users: usersCount,
-          scans: scansCount,
-          reports: reportsCount,
-          subscriptions: subscriptionsCount,
-          webhookEvents: webhookEventsCount,
-          creditTransactions: creditTransactionsCount,
-          analyticsEvents: analyticsEventsCount
+          users: countTable('users'),
+          scans: countTable('scans'),
+          reports: countTable('reports'),
+          subscriptions: countTable('subscriptions'),
+          webhookEvents: countTable('webhook_events'),
+          creditTransactions: countTable('credit_transactions'),
+          analyticsEvents: countTable('analytics_events'),
+          evidence: countTable('evidence'),
+          fingerprints: countTable('video_fingerprints'),
+          detectionHistory: countTable('detection_history'),
+          policyVersions: countTable('policy_versions'),
+          outcomeFeedback: countTable('outcome_feedback'),
+          channelProfiles: countTable('channel_profiles'),
+          channelIntelligence: countTable('channel_intelligence'),
+          billingAuditArchive: countTable('billing_audit_archive'),
         }
       };
+    } catch (err) {
+      if (restoredDb) {
+        try { restoredDb.close(); } catch { /* ignore */ }
+        restoredDb = null;
+      }
+      for (const cleanupTarget of [destPath, `${destPath}-wal`, `${destPath}-shm`]) {
+        if (fs.existsSync(cleanupTarget)) {
+          try { fs.unlinkSync(cleanupTarget); } catch { /* ignore */ }
+        }
+      }
+      throw err;
     } finally {
-      restoredDb.close();
+      if (restoredDb) {
+        try { restoredDb.close(); } catch { /* ignore */ }
+      }
     }
   }
 
