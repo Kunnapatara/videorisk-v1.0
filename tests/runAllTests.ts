@@ -170,6 +170,10 @@ async function main() {
     const { runRetentionQueueLookupFailsafeTests } = await import('./retention_queue_lookup_failsafe.test');
     await runRetentionQueueLookupFailsafeTests();
 
+    // Run Suite 36: Backup Inventory, Rotation Planner & Recovery Verification
+    const { runBackupRotationAndRecoveryVerificationTests } = await import('./backup_rotation_and_recovery_verification.test');
+    await runBackupRotationAndRecoveryVerificationTests();
+
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(2);
     console.log(`\n🎉 ALL AUTOMATED VERIFICATION SUITES COMPLETED SUCCESSFULLY in ${elapsed}s!`);
     process.exit(0);

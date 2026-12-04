@@ -4017,8 +4017,20 @@ export class SqliteStorageRepository implements IStorageRepository {
     }
 
     const backupDir = targetDir ? path.resolve(targetDir.trim()) : path.resolve(process.cwd(), 'backups');
-    if (!fs.existsSync(backupDir)) {
-      fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+    try {
+      const dirLstat = fs.lstatSync(backupDir);
+      if (dirLstat.isSymbolicLink()) {
+        throw new Error(`Invalid backup directory: symlink backup directory is not allowed: ${backupDir}`);
+      }
+      if (!dirLstat.isDirectory()) {
+        throw new Error(`Invalid backup directory: target is not a directory: ${backupDir}`);
+      }
+    } catch (err: any) {
+      if (err?.code === 'ENOENT') {
+        fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+      } else {
+        throw err;
+      }
     }
 
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -4063,9 +4075,10 @@ export class SqliteStorageRepository implements IStorageRepository {
       // Immediately verify generated backup integrity
       const verifyDb = new DatabaseSync(backupPath, { readOnly: true });
       try {
-        const integrityCheck = (verifyDb.prepare('PRAGMA integrity_check;').get() as any)?.integrity_check;
-        if (integrityCheck !== 'ok') {
-          throw new Error(`Generated backup integrity check failed: ${integrityCheck}`);
+        const integrityRows = verifyDb.prepare('PRAGMA integrity_check;').all() as Array<{ integrity_check?: string }>;
+        if (integrityRows.length !== 1 || integrityRows[0]?.integrity_check !== 'ok') {
+          const detail = integrityRows.map(r => r?.integrity_check || 'unknown').join('; ');
+          throw new Error(`Generated backup integrity check failed: ${detail}`);
         }
       } finally {
         verifyDb.close();
@@ -4146,20 +4159,32 @@ export class SqliteStorageRepository implements IStorageRepository {
       throw new Error(`Refusing restore: destination path targets active or production database: ${destPath}`);
     }
 
-    fs.copyFileSync(resolvedBackupPath, destPath);
     try {
-      fs.chmodSync(destPath, 0o600);
-    } catch {
-      // Best-effort restrictive permissions
+      const destLstat = fs.lstatSync(destPath);
+      if (destLstat.isSymbolicLink() || fs.existsSync(destPath)) {
+        throw new Error(`Refusing to overwrite existing file or symlink at restore target: ${destPath}`);
+      }
+    } catch (err: any) {
+      if (err?.code !== 'ENOENT') {
+        throw err;
+      }
     }
 
     let restoredDb: DatabaseSync | null = null;
     try {
+      fs.copyFileSync(resolvedBackupPath, destPath, fs.constants.COPYFILE_EXCL);
+      try {
+        fs.chmodSync(destPath, 0o600);
+      } catch {
+        // Best-effort restrictive permissions
+      }
+
       // Open isolated test connection to verify integrity, FK consistency, tables, and migrations
       restoredDb = new DatabaseSync(destPath);
-      const integrityCheck = (restoredDb.prepare('PRAGMA integrity_check;').get() as any)?.integrity_check;
-      if (integrityCheck !== 'ok') {
-        throw new Error(`Restored database integrity check failed: ${integrityCheck}`);
+      const integrityRows = restoredDb.prepare('PRAGMA integrity_check;').all() as Array<{ integrity_check?: string }>;
+      if (integrityRows.length !== 1 || integrityRows[0]?.integrity_check !== 'ok') {
+        const detail = integrityRows.map(r => r?.integrity_check || 'unknown').join('; ');
+        throw new Error(`Restored database integrity check failed: ${detail}`);
       }
 
       restoredDb.exec('PRAGMA foreign_keys = ON;');
