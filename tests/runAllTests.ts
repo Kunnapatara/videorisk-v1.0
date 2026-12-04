@@ -166,6 +166,10 @@ async function main() {
     const { runCommercialSecurityVerificationTests } = await import('./commercial_security_verification.test');
     await runCommercialSecurityVerificationTests();
 
+    // Run Suite 35: Retention Queue Lookup Fail-Safe Regression (Tests A-F)
+    const { runRetentionQueueLookupFailsafeTests } = await import('./retention_queue_lookup_failsafe.test');
+    await runRetentionQueueLookupFailsafeTests();
+
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(2);
     console.log(`\n🎉 ALL AUTOMATED VERIFICATION SUITES COMPLETED SUCCESSFULLY in ${elapsed}s!`);
     process.exit(0);

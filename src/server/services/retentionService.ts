@@ -139,17 +139,29 @@ export class RetentionService {
 
     try {
       let allScans = await this.storage.scans.getAllScans();
-      const activeScanJobIds = new Set<string>();
+      const protectedScanIds = new Set<string>();
 
-      // Track active RUNNING queue jobs once so we never touch active media
+      // Track active RUNNING queue jobs once so we never touch active media.
+      // Fail-safe: if queue job lookup fails for a scan, protect that scan and its
+      // media/temp artifacts for this sweep instead of assuming no job is running.
       for (const scan of allScans) {
         try {
           const job = await this.storage.queue.getJobByScanId(scan.id);
           if (job && job.status === 'RUNNING') {
-            activeScanJobIds.add(scan.id);
+            protectedScanIds.add(scan.id);
           }
-        } catch {
-          // Conservative: ignore individual queue lookup failure
+        } catch (err: any) {
+          errors++;
+          protectedScanIds.add(scan.id);
+          const safeCode =
+            typeof err?.code === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(err.code.trim())
+              ? err.code.trim()
+              : typeof err?.name === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(err.name.trim())
+                ? err.name.trim()
+                : 'QUEUE_LOOKUP_ERROR';
+          console.error(
+            `[Retention] Queue job status lookup failed (${safeCode}); protecting scan (${scan.id}) media and artifacts for this sweep.`
+          );
         }
       }
 
@@ -158,7 +170,7 @@ export class RetentionService {
       // ------------------------------------------------------------------
       for (const scan of allScans) {
         if (scan.status !== 'CLEANUP_PENDING') continue;
-        if (activeScanJobIds.has(scan.id)) continue;
+        if (protectedScanIds.has(scan.id)) continue;
 
         try {
           const paths = collectScanMediaPaths(scan, { uploadDir: this.uploadDir });
@@ -211,7 +223,7 @@ export class RetentionService {
 
       for (const scan of allScans) {
         if (scan.status !== 'COMPLETED' && scan.status !== 'FAILED') continue;
-        if (activeScanJobIds.has(scan.id)) continue;
+        if (protectedScanIds.has(scan.id)) continue;
         if ((scan.metadata as any)?.mediaExpired === true) continue;
 
         const referenceIso = scan.completedAt || scan.createdAt;
@@ -306,6 +318,11 @@ export class RetentionService {
             if (scan.videoPath && scan.videoPath.trim()) referencedByRemainingScans.add(path.resolve(scan.videoPath));
             if (scan.proxyPath && scan.proxyPath.trim()) referencedByRemainingScans.add(path.resolve(scan.proxyPath));
             if (scan.thumbnailPath && scan.thumbnailPath.trim()) referencedByRemainingScans.add(path.resolve(scan.thumbnailPath));
+            if (protectedScanIds.has(scan.id)) {
+              for (const collected of collectScanMediaPaths(scan, { uploadDir: this.uploadDir })) {
+                referencedByRemainingScans.add(path.resolve(collected));
+              }
+            }
           }
 
           for (const up of allUploads) {
@@ -359,8 +376,31 @@ export class RetentionService {
       // ------------------------------------------------------------------
       // 4. Clean expired temporary frame captures & `.tmp` files inside uploadDir
       // ------------------------------------------------------------------
+      const protectedTempDirs = new Set<string>();
+      const protectedMediaStems = new Set<string>();
+      for (const scan of allScans) {
+        if (!protectedScanIds.has(scan.id)) continue;
+        const metaTempDir = (scan.metadata as any)?.tempFramesDir;
+        if (typeof metaTempDir === 'string' && metaTempDir.trim()) {
+          protectedTempDirs.add(path.resolve(metaTempDir.trim()));
+        }
+        for (const p of [scan.videoPath, scan.proxyPath, scan.thumbnailPath]) {
+          if (typeof p === 'string' && p.trim()) {
+            const stem = path.basename(p.trim(), path.extname(p.trim()));
+            if (stem && stem.length >= 3) {
+              protectedMediaStems.add(stem);
+            }
+          }
+        }
+      }
+
       const tempCutoffMs = startedAtMs - config.tempArtifactRetentionHours * 60 * 60 * 1000;
-      tempArtifactsRemoved += this.cleanupTemporaryArtifacts(tempCutoffMs, activeScanJobIds);
+      tempArtifactsRemoved += this.cleanupTemporaryArtifacts(
+        tempCutoffMs,
+        protectedScanIds,
+        protectedTempDirs,
+        protectedMediaStems
+      );
     } finally {
       this.sweepInProgress = false;
     }
@@ -401,10 +441,52 @@ export class RetentionService {
     return summary;
   }
 
-  private cleanupTemporaryArtifacts(tempCutoffMs: number, activeScanJobIds: Set<string>): number {
+  private isArtifactLinkedToProtectedScan(
+    entryName: string,
+    resolvedPath: string,
+    protectedScanIds: Set<string>,
+    protectedTempDirs: Set<string>,
+    protectedMediaStems: Set<string>
+  ): boolean {
+    if (protectedTempDirs.has(resolvedPath)) {
+      return true;
+    }
+    for (const id of protectedScanIds) {
+      if (
+        entryName === id ||
+        entryName.startsWith(`${id}_`) ||
+        entryName.startsWith(`${id}-`) ||
+        entryName.startsWith(`${id}.`) ||
+        entryName.includes(`_${id}_`) ||
+        entryName.includes(`_${id}.`) ||
+        entryName.startsWith(`.probe_${id}`)
+      ) {
+        return true;
+      }
+    }
+    for (const stem of protectedMediaStems) {
+      if (
+        entryName.startsWith(`${stem}.`) ||
+        entryName.startsWith(`${stem}_`) ||
+        entryName.startsWith(`.probe_${stem}`) ||
+        entryName.startsWith(`proxy_${stem}.`) ||
+        entryName.includes(`_${stem}.`)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private cleanupTemporaryArtifacts(
+    tempCutoffMs: number,
+    protectedScanIds: Set<string>,
+    protectedTempDirs: Set<string> = new Set(),
+    protectedMediaStems: Set<string> = new Set()
+  ): number {
     let removed = 0;
 
-    // 4a. Stale files inside uploads/frames/* and uploads/ocr_frames/* not tied to an active RUNNING scan
+    // 4a. Stale files inside uploads/frames/* and uploads/ocr_frames/* not tied to a protected scan
     const cleanArtifactSubtree = (dirPath: string): void => {
       try {
         const subEntries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -416,6 +498,17 @@ export class RetentionService {
             env: this.env,
           });
           if (!subVal.isSafe) continue;
+          if (
+            this.isArtifactLinkedToProtectedScan(
+              subEntry.name,
+              subVal.resolvedPath,
+              protectedScanIds,
+              protectedTempDirs,
+              protectedMediaStems
+            )
+          ) {
+            continue;
+          }
 
           if (subEntry.isDirectory()) {
             cleanArtifactSubtree(subVal.resolvedPath);
@@ -449,12 +542,19 @@ export class RetentionService {
           });
           if (!validation.isSafe) continue;
 
-          if (entry.isDirectory()) {
-            const isActiveJobDir = Array.from(activeScanJobIds).some(
-              (id) => entry.name === id || entry.name.startsWith(`${id}_`)
-            );
-            if (isActiveJobDir) continue;
+          if (
+            this.isArtifactLinkedToProtectedScan(
+              entry.name,
+              validation.resolvedPath,
+              protectedScanIds,
+              protectedTempDirs,
+              protectedMediaStems
+            )
+          ) {
+            continue;
+          }
 
+          if (entry.isDirectory()) {
             try {
               cleanArtifactSubtree(validation.resolvedPath);
               if (fs.readdirSync(validation.resolvedPath).length === 0) {
@@ -495,6 +595,17 @@ export class RetentionService {
             env: this.env,
           });
           if (!validation.isSafe || this.isTrustedPublicPath(validation.resolvedPath)) continue;
+          if (
+            this.isArtifactLinkedToProtectedScan(
+              entry.name,
+              validation.resolvedPath,
+              protectedScanIds,
+              protectedTempDirs,
+              protectedMediaStems
+            )
+          ) {
+            continue;
+          }
           try {
             const stat = fs.statSync(validation.resolvedPath);
             if (stat.mtimeMs < tempCutoffMs) {
